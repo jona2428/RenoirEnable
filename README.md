@@ -45,6 +45,8 @@ It does not modify any system file: all changes are made in memory and are lost 
 - A machine with AMD Renoir `1002:1636` booting with **OpenCore**.
 - macOS 26.7.3 (25G342).
 - Tested with SIP partially disabled in OpenCore (`csr-active-config` = `03 0A 00 00`); whether this is required has not been tested.
+- **Do not use WhateverGreen** (or any other kext that patches the AMD graphics drivers) together with RenoirEnable. The test machine does not load it; the combination has not been tested and may conflict.
+- RenoirEnable does not depend on Lilu.
 
 ## Installation
 
