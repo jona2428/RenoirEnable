@@ -1,0 +1,6 @@
+driver/salida/
+driver/personas.inc
+driver/renoir_fw.inc
+herramientas/MacKernelSDK/
+linux-firmware/
+__pycache__/
