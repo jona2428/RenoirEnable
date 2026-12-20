@@ -26,7 +26,7 @@ No modifica ningún archivo del sistema: todos los cambios se hacen en memoria y
 | OpenGL | Sí, 4.1 |
 | Vídeo | Reproducción 4K fluida |
 | Navegador | WebGL y WebGPU con aceleración por hardware |
-| Pantalla | HDMI 1920×1080 a 75 Hz; macOS usa un framebuffer de 30 bits (ARGB2101010) |
+| Pantalla | HDMI 1920×1080 a 75 Hz, **10 bits por color** (deep color de HDMI, medido en los registros del hardware) |
 | Reposo | Sí, vuelve con aceleración |
 | Apagar y reiniciar | Sí |
 
@@ -34,7 +34,6 @@ No modifica ningún archivo del sistema: todos los cambios se hacen en memoria y
 
 - **Sólo macOS 26.7.3, build 25G342.** Los parches usan direcciones exactas de los drivers de esa versión. Con otra versión no debe usarse.
 - **Sólo probado en un equipo** (Renoir `1002:1636`) y con **una** pantalla HDMI. Otras Renoir, Lucienne o Cezanne no están probadas y el kext no se carga en ellas.
-- Color de 10 bits sin verificar: macOS informa un framebuffer de 30 bits, pero no se ha comprobado que la salida a 10 bits sea correcta. Es lo siguiente después de esta beta.
 - En el registro del sistema aparecen muchos `AMD ERROR! Failed to allocate size:…`. Son inofensivos: el test de estrés los provoca y no falla nada.
 - Al apagar puede aparecer un informe «shutdown stall» (apagado lento de algunas apps). No es un fallo del driver.
 - Información del sistema muestra la gráfica como «AMD Radeon Navi10» (y la conexión como DisplayPort) porque se reutilizan los drivers Navi10/Vega10 de Apple. Es cosmético; está previsto ponerle el nombre correcto.

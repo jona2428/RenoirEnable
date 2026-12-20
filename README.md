@@ -26,7 +26,7 @@ It does not modify any system file: all changes are made in memory and are lost 
 | OpenGL | Yes, 4.1 |
 | Video | Smooth 4K playback |
 | Browser | WebGL and WebGPU with hardware acceleration |
-| Display | HDMI 1920×1080 at 75 Hz; macOS uses a 30-bit framebuffer (ARGB2101010) |
+| Display | HDMI 1920×1080 at 75 Hz, **10 bits per color** (HDMI deep color, measured in the hardware registers) |
 | Sleep | Yes, returns with acceleration |
 | Shutdown and restart | Yes |
 
@@ -34,7 +34,6 @@ It does not modify any system file: all changes are made in memory and are lost 
 
 - **macOS 26.7.3, build 25G342 only.** The patches use exact addresses in the drivers of that version. Do not use it with any other version.
 - **Tested on one machine only** (Renoir `1002:1636`) and with **one** HDMI display. Other Renoir, Lucienne or Cezanne parts are untested and the kext does not load on them.
-- 10-bit color is not verified yet: macOS reports a 30-bit framebuffer, but correct 10-bit output has not been checked. It is the next goal after this beta.
 - The system log shows many `AMD ERROR! Failed to allocate size:…` messages. They are harmless: the stress test triggers them and nothing fails.
 - On shutdown a "shutdown stall" report may appear (slow shutdown of some apps). It is not a driver fault.
 - System Information shows the GPU as "AMD Radeon Navi10" (and the connection as DisplayPort) because Apple's Navi10/Vega10 drivers are reused. Cosmetic; a proper name is planned.
