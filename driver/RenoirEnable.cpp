@@ -10052,6 +10052,42 @@ static void rceDispPublish(void)
 	      (unsigned)(uint64_t)gDalObj, (unsigned)(uint64_t)gDalFbObj, gDalCount);
 }
 
+// ficha 0062: sonda de sólo lectura (-rce62)
+// Offsets: dcn_2_1_0_offset.h:7269,7351,7433,7515 (FMTn_FMT_BIT_DEPTH_CONTROL), 9689-11009 (DIGn_HDMI_CONTROL);
+// base DCN segmento 2 = 0x34C0 dwords: renoir_ip_offset.h:1369.  No escribe nada en la GPU.
+static bool gProbe62;
+static void p62Thread(void *, wait_result_t)
+{
+	static const uint32_t regs[9] = { 0x1841, 0x189b, 0x18f5, 0x194f, 0x2071, 0x2171, 0x2271, 0x2371, 0x2471 };
+	uint32_t v[9];
+	IOSleep(60000);
+	for (unsigned i = 0; i < 9; i++) v[i] = 0xFFFFFFFFu;
+	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, findIgpu());
+	IOMemoryMap *map = pci ? pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5) : nullptr;
+	if (map) {
+		for (unsigned i = 0; i < 9; i++)
+			if (map->getLength() >= (0x34C0ULL + regs[i] + 1) * 4)
+				v[i] = ((volatile uint32_t *)(uintptr_t)map->getVirtualAddress())[0x34C0 + regs[i]];
+		map->release();
+	}
+	char m[160];
+	snprintf(m, sizeof(m), "fmt=%08X,%08X,%08X,%08X dig=%08X,%08X,%08X,%08X,%08X",
+	         v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
+	if (gIgpuNode) {
+		OSString *s = OSString::withCString(m);
+		if (s) { gIgpuNode->setProperty("renoirlab-0062", s); s->release(); }
+	}
+	char l[176];
+	snprintf(l, sizeof(l), "p62:%s", m);
+	accMark(l);
+}
+static void startProbe62(void)
+{
+	thread_t th = nullptr;
+	if (kernel_thread_start(&p62Thread, nullptr, &th) == KERN_SUCCESS)
+		thread_deallocate(th);
+}
+
 // v57 (despertar, pantalla): tras suspender, OTG0 GLOBAL_SYNC_STATUS queda a 0 (INT_EN b0/b12 perdidos) y
 // los hilos que en boot encienden esas interrupciones (dispFix/txnAssist/swVblank) ya habian terminado
 // (180 rondas / uptime 300 s). dispWin() los mantiene vivos 120 s tras cada despertar; fuera de la ventana
@@ -13314,6 +13350,12 @@ static void startReposoProbe(void)
 		thread_deallocate(th);
 }
 
+// Ficha 0064: UUID del kernel de macOS 26.7.3 (25G342); en xnu es char kernel_uuid_string[37]
+// (fuentes-publicas/xnu/osfmk/kern/debug.c:365). Valor: apple/kernel-kdk-26.7.3, dwarfdump --uuid.
+extern "C" char kernel_uuid_string[];
+static const char kKernelUuid25G342[] = "28267FD5-3E1E-3686-8A1C-E73E2466FCFB";
+static bool gOtraVersion;
+
 extern "C" kern_return_t RenoirEnable_kern_start(kmod_info_t *, void *)
 {
 	gSmuLock = IOLockAlloc();
@@ -13354,6 +13396,14 @@ extern "C" kern_return_t RenoirEnable_kern_start(kmod_info_t *, void *)
 	// Diagnostic threads
 	// (-rceWatch, -rceAccProbe*, -rceAlive) stay opt-in: nothing runs unless asked for.
 	gLive = !bootArg("-rceDry") && !bootArg("-rceNoLive");
+	// Ficha 0064: la comprobacion de version va aqui, antes de abrir personalidades, publicar
+	// propiedades o lanzar hilos de parcheo: todo eso cuelga de gLive. Sin boot-arg de escape.
+	gOtraVersion = strncmp(kernel_uuid_string, kKernelUuid25G342, 37) != 0;
+	if (gOtraVersion) {
+		gLive = false;
+		IOLog(RCE_TAG "esta version de macOS no esta soportada (solo 26.7.3 / 25G342): UUID del kernel encontrado=%.36s esperado=%s; el driver queda apagado\n",
+		      kernel_uuid_string, kKernelUuid25G342);
+	}
 	gNoSdmaPwr = bootArg("-rceNoSdmaPwr");
 	gDcnIntEn = !bootArg("-rceNoDcnIntEn");
 	gQuiet = !bootArg("-rceNoQuiet");
@@ -13435,6 +13485,7 @@ extern "C" kern_return_t RenoirEnable_kern_start(kmod_info_t *, void *)
 	gH6On = bootArg("-rceH6");                  // ficha 0031: sonda H6 pasiva (OFF por defecto)
 	gSwz0On = !bootArg("-rceNoSwz0");             // ficha 0038 B: swizzle 0 (ON por defecto; -rceNoSwz0 lo apaga; -rceSwz0 aceptado sin efecto)
 	gProbe49 = bootArg("-rce49");               // ficha 0049: sonda de solo lectura (OFF por defecto)
+	gProbe62 = bootArg("-rce62");               // ficha 0062: sonda de solo lectura (OFF por defecto)
 	gReposoProbe = bootArg("-rceReposoProbe");   // ficha 0036: sonda de reposo (OFF por defecto)
 	gSleepNoBlock = !bootArg("-rceNoSleepNoBlock");   // ficha 0038 C: no bloquear contexto por reposo (ON por defecto; -rceNoSleepNoBlock lo apaga; -rceSleepNoBlock aceptado sin efecto)
 	gFlipOpt1 = !bootArg("-rceNoFlipOpt1");       // ficha 0038 A: Flip Option 1 fail-closed (ON por defecto; -rceNoFlipOpt1 lo apaga; -rceFlipOpt1 aceptado sin efecto)
@@ -13464,7 +13515,7 @@ extern "C" kern_return_t RenoirEnable_kern_start(kmod_info_t *, void *)
 				thread_deallocate(th);
 		}
 	}
-	snprintf(gStatus, sizeof(gStatus), "start=ok mode=%s", gLive ? "live" : "dry");
+	snprintf(gStatus, sizeof(gStatus), "start=ok mode=%s", gOtraVersion ? "otra-version" : (gLive ? "live" : "dry"));
 	IOLog(RCE_TAG "%s matchOff=%d propsOff=%d copies=%d matchNow=%d\n",
 	      gStatus, gMatchOff, gPropsOff, gCopies, gMatchNow);
 
@@ -13477,6 +13528,7 @@ extern "C" kern_return_t RenoirEnable_kern_start(kmod_info_t *, void *)
 	startHeartbeat();
 	if (gReposoProbe) startReposoProbe();   // ficha 0036
 	if (gProbe49) startProbe49();           // ficha 0049
+	if (gProbe62) startProbe62();           // ficha 0062
 	if (gAlive) startAlive();
 	if (!gNoAgp) {
 		thread_t th = nullptr;

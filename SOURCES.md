@@ -1,7 +1,8 @@
 # Sources
 
-Where each part of the driver comes from. Addresses refer to the macOS 26.7.3 (25G342) kexts; before writing, each patch
-checks that the original bytes match and, if they do not, touches nothing.
+Where each part of the driver comes from. Addresses refer to the macOS 26.7.3 (25G342) kexts; before writing, each code patch
+checks that the original bytes match and, if they do not, touches nothing. One exception: the HWLibs device table entry is written after
+checking only that the kext is there. Since 0.1.1 none of this runs unless the kernel is the 25G342 one.
 
 ## Source types
 
@@ -19,6 +20,8 @@ checks that the original bytes match and, if they do not, touches nothing.
 | Part (function in `driver/RenoirEnable.cpp`) | What it does | Source |
 |---|---|---|
 | `patchPersonalities`, `RCE_APU` | Adds Apple's personalities with `IOPCIMatch` `0x16361002` | Apple (`Info.plist`), Linux (Renoir id), measured |
+| Version check at boot (`kKernelUuid25G342`) | Turns the driver off if the kernel is not the 25G342 one | Apple (kernel UUID in the KDK), xnu source (`kernel_uuid_string`), measured |
+| GPU name (`driver/props.inc`: `model`, `ATY,FamilyName`, `ATY,DeviceName`) | Shows "AMD Radeon Graphics" | Apple (which properties the drivers read); the text comes from the processor's own name string |
 | Kext addresses in the system collection | To locate each patch in memory | Apple (`LC_FILESET_ENTRY` of `SystemKernelExtensions.kc`) |
 | HWLibs device table (type 3) | Makes HWLibs handle `0x1636` | Apple (HWLibs table), measured |
 | `patchAsicInfoRenoir` (`revNo` 0, `emuRevNo` `0x91`) | Family and revision for the display | Linux (`RENOIR_A0` in `dal_asic_id.h`) |

@@ -32,11 +32,11 @@ No modifica ningún archivo del sistema: todos los cambios se hacen en memoria y
 
 ## Límites
 
-- **Sólo macOS 26.7.3, build 25G342.** Los parches usan direcciones exactas de los drivers de esa versión. Con otra versión no debe usarse.
+- **Sólo macOS 26.7.3, build 25G342.** Los parches usan direcciones exactas de los drivers de esa versión. Desde la 0.1.1 el kext comprueba el kernel al arrancar y, en cualquier otra versión, se apaga solo: macOS debería arrancar entonces sin aceleración gráfica. Se probó simulando otra versión, no en una real, así que no actualices macOS confiando en ello. **La 0.1.0 no tiene esta comprobación.**
 - **Sólo probado en un equipo** (Renoir `1002:1636`) y con **una** pantalla HDMI. Otras Renoir, Lucienne o Cezanne no están probadas y el kext no se carga en ellas.
 - En el registro del sistema aparecen muchos `AMD ERROR! Failed to allocate size:…`. Son inofensivos: el test de estrés los provoca y no falla nada.
 - Al apagar puede aparecer un informe «shutdown stall» (apagado lento de algunas apps). No es un fallo del driver.
-- Información del sistema muestra la gráfica como «AMD Radeon Navi10» (y la conexión como DisplayPort) porque se reutilizan los drivers Navi10/Vega10 de Apple. Es cosmético; está previsto ponerle el nombre correcto.
+- Información del sistema muestra la conexión HDMI como DisplayPort. Es cosmético. (La 0.1.0 también mostraba la gráfica como «AMD Radeon Navi10»; desde la 0.1.1 es «AMD Radeon Graphics».)
 - Algunos parches son **empíricos**: se sabe qué cambian y que sin ellos el arranque falla, pero no se entiende del todo por qué (ver `SOURCES.md`).
 
 ## Requisitos

@@ -32,11 +32,11 @@ It does not modify any system file: all changes are made in memory and are lost 
 
 ## Limits
 
-- **macOS 26.7.3, build 25G342 only.** The patches use exact addresses in the drivers of that version. Do not use it with any other version.
+- **macOS 26.7.3, build 25G342 only.** The patches use exact addresses in the drivers of that version. Since 0.1.1 the kext checks the kernel at boot and, on any other version, turns itself off: macOS should then start without graphics acceleration. This was tested by simulating a different version, not on a real one, so do not update macOS relying on it. **0.1.0 has no such check.**
 - **Tested on one machine only** (Renoir `1002:1636`) and with **one** HDMI display. Other Renoir, Lucienne or Cezanne parts are untested and the kext does not load on them.
 - The system log shows many `AMD ERROR! Failed to allocate size:…` messages. They are harmless: the stress test triggers them and nothing fails.
 - On shutdown a "shutdown stall" report may appear (slow shutdown of some apps). It is not a driver fault.
-- System Information shows the GPU as "AMD Radeon Navi10" (and the connection as DisplayPort) because Apple's Navi10/Vega10 drivers are reused. Cosmetic; a proper name is planned.
+- System Information shows the HDMI connection as DisplayPort. Cosmetic. (0.1.0 also showed the GPU as "AMD Radeon Navi10"; since 0.1.1 it is "AMD Radeon Graphics".)
 - Some patches are **empirical**: it is known what they change and that boot fails without them, but it is not fully understood why (see `SOURCES.md`).
 
 ## Requirements
