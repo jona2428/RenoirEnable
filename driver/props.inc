@@ -11,5 +11,8 @@ static const Prop kProps[] = {
     {"model", kData, 0, "AMD Radeon Graphics", sizeof("AMD Radeon Graphics")}, // apple/x6kfb.s:0x3bd54 (ficha 0063); 20 bytes
     {"ATY,FamilyName", kData, 0, "Radeon", sizeof("Radeon")},                  // apple/x6kfb.s:0x3bdb5 (ficha 0063); 7 bytes
     {"ATY,DeviceName", kData, 0, "Graphics", sizeof("Graphics")},              // apple/x6kfb.s:0x3bdec (ficha 0063); 9 bytes
+    // Ficha 0069: llave propia, SIEMPRE la ultima. Es el IOPropertyMatch de nuestra copia de AMDRadeonX6000_AmdGpuWrangler
+    // (la unica sin llave de Apple); IOService.cpp:7872-7905 evalua IOPropertyMatch contra el nodo en cada pasada.
+    {"RenoirEnableListo", kBool, 1, nullptr, 0},
 };
-static const unsigned kPropCount = 6;
+static const unsigned kPropCount = 7;

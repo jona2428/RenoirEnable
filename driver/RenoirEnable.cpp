@@ -39,7 +39,7 @@
 // Boot arguments (all optional):
 //   -rceDry / -rceNoLive  turn the enablement off (live is the default; -rceLive is accepted, no effect)
 //   -rceNoMatch    live, but do not touch the match lists (properties only)
-//   -rceCopies     skip the in-place patch, use added copies
+//   -rceCopies     accepted, no effect (ficha 0069: always added copies)
 //   -rcePropsOff   live, but inject no properties (matching-only experiment)
 //   -rceMatchNow   addDrivers(..., true): force a matching pass from start
 //                  (experiment only; see the panic rule above)
@@ -90,7 +90,6 @@ static const char *kPersonaXML[RCE_PERSONA_COUNT] = {
 // Match list: only the tested machine (0x16361002). The other APUs (Raven 0x15DD/0x15D8, Renoir 0x15E7/0x164C/0x1638)
 // stay out until someone tests them; ids from fuentes-publicas/linux/drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c:2049-2050,2072-2075.
 #define RCE_APU "0x16361002"
-#define RCE_DEVICE_ID_TOKEN "0x16361002"
 
 #define RCE_NVRAM_STATUS   "renoirlab-status"
 #define RCE_NVRAM_ATTACH   "renoirlab-attach"
@@ -115,7 +114,6 @@ static bool     gPropsOff;      // -rcePropsOff
 static bool     gCopies;        // -rceCopies
 static bool     gMatchNow;      // -rceMatchNow
 static bool     gInjected;
-static bool     gInjectionStarted;
 static bool     gReporterStarted;
 static bool     gStatusWritten;
 static bool     gPatchOff;       // -rceNoPatch
@@ -247,108 +245,8 @@ static void setStatus(IOService *provider, const char *extra)
 	gStatusWritten = true;
 }
 
-// ---------------------------------------------------------------------------
-// Matching: widen the live personality entries in place.
-// ---------------------------------------------------------------------------
-
-static OSOrderedSet *findPersonalitiesByClass(const char *ioClass)
-{
-	if (!gIOCatalogue) return nullptr;
-	OSString *cls = OSString::withCString(ioClass);
-	OSDictionary *q = OSDictionary::withCapacity(1);
-	if (!cls || !q) { if (cls) cls->release(); if (q) q->release(); return nullptr; }
-	q->setObject("IOClass", cls);
-	cls->release();
-	SInt32 generation = 0;
-	OSOrderedSet *set = gIOCatalogue->findDrivers(q, &generation);
-	q->release();
-	return set;
-}
-
-static bool personalityListHas(const char *ioClass, const char *needle)
-{
-	OSOrderedSet *set = findPersonalitiesByClass(ioClass);
-	if (!set) return false;
-	bool found = false;
-	OSCollectionIterator *it = OSCollectionIterator::withCollection(set);
-	while (it) {
-		OSObject *o = it->getNextObject();
-		if (!o) break;
-		OSDictionary *pers = OSDynamicCast(OSDictionary, o);
-		if (!pers) continue;
-		OSString *ids = OSDynamicCast(OSString, pers->getObject("IOPCIMatch"));
-		if (ids && hasSubstr(ids->getCStringNoCopy(), needle)) { found = true; break; }
-	}
-	if (it) it->release();
-	set->release();
-	return found;
-}
-
-static bool personalityGateOpen(const char *ioClass)
-{
-	OSOrderedSet *set = findPersonalitiesByClass(ioClass);
-	if (!set) return false;
-	bool open = false;
-	OSCollectionIterator *it = OSCollectionIterator::withCollection(set);
-	while (it) {
-		OSObject *o = it->getNextObject();
-		if (!o) break;
-		OSDictionary *pers = OSDynamicCast(OSDictionary, o);
-		if (!pers) continue;
-		OSDictionary *gate = OSDynamicCast(OSDictionary, pers->getObject("IOPropertyMatch"));
-		if (!gate || gate->getCount() == 0) { open = true; break; }
-	}
-	if (it) it->release();
-	set->release();
-	return open;
-}
-
-// Returns true only if every target class was found, rewritten and verified by a
-// second lookup. If findDrivers hands back copies instead of the live entries the
-// rewrite is invisible to the second lookup, and the caller falls back to copies.
-static bool patchPersonalities(void)
-{
-	unsigned found = 0;
-	for (unsigned i = 0; i < kTargetCount; i++) {
-		OSOrderedSet *set = findPersonalitiesByClass(kTargets[i].ioClass);
-		if (!set) continue;
-		OSCollectionIterator *it = OSCollectionIterator::withCollection(set);
-		while (it) {
-			OSObject *o = it->getNextObject();
-			if (!o) break;
-			OSDictionary *pers = OSDynamicCast(OSDictionary, o);
-			if (!pers) continue;
-			OSString *ids = OSString::withCString(kTargets[i].apuList);
-			if (ids) { pers->setObject("IOPCIMatch", ids); ids->release(); found++; }
-			// Three of the four personalities gate on IOPropertyMatch
-			// (LoadController / LoadHWServices / LoadAccelerator). That gate is
-			// evaluated when the candidate set is built, before any probe can
-			// inject the block; an empty match table is vacuously true, so the
-			// candidate is always considered and our properties are in place
-			// before the drivers start reading them.
-			if (pers->getObject("IOPropertyMatch")) {
-				OSDictionary *open = OSDictionary::withCapacity(1);
-				if (open) { pers->setObject("IOPropertyMatch", open); open->release(); }
-			}
-		}
-		if (it) it->release();
-		set->release();
-	}
-	if (!found) return false;
-
-	for (unsigned i = 0; i < kTargetCount; i++) {
-		if (!personalityListHas(kTargets[i].ioClass, RCE_DEVICE_ID_TOKEN))
-			return false;
-		if (!personalityGateOpen(kTargets[i].ioClass))
-			return false;
-	}
-	gMatchCount = found;
-	return true;
-}
-
-// Fallback: verbatim copies of Apple's personalities with the widened list. They
-// keep Apple's CFBundleIdentifier, which is what attached on this
-// machine; it is only reached when the in-place rewrite is not visible.
+// Verbatim copies of Apple's personalities with the widened list (ficha 0069: siempre copias; ya no se
+// reescriben las entradas vivas). Keep Apple's CFBundleIdentifier, which is what attached on this machine.
 static bool addPersonalityCopies(bool triggerMatching)
 {
 	if (!gIOCatalogue) return false;
@@ -368,6 +266,19 @@ static bool addPersonalityCopies(bool triggerMatching)
 					list = kTargets[t].apuList;
 			OSString *ids = OSString::withCString(list);
 			if (ids) { pers->setObject("IOPCIMatch", ids); ids->release(); }
+			// Ficha 0069: la copia de AmdGpuWrangler no traia IOPropertyMatch; se le pone la llave que sólo
+			// se publica en GFX0 tras la comprobacion (IOService.cpp:7872-7905 evalua IOPropertyMatch en cada pasada).
+			if (!strcmp(cls->getCStringNoCopy(), kTargets[0].ioClass)) {
+				OSDictionary *gate = OSDictionary::withCapacity(1);
+				bool gateOk = gate && gate->setObject("RenoirEnableListo", kOSBooleanTrue) &&
+				              pers->setObject("IOPropertyMatch", gate);
+				if (gate) gate->release();
+				if (!gateOk) {   // sin llave no se anade: la copia abriria la puerta antes de la comprobacion
+					IOLog(RCE_TAG "AmdGpuWrangler: no se pudo poner la llave; copia descartada\n");
+					pers->release();
+					continue;
+				}
+			}
 		}
 		add->setObject(pers);
 		pers->release();
@@ -379,31 +290,6 @@ static bool addPersonalityCopies(bool triggerMatching)
 	IOLog(RCE_TAG "personality copies: %u addDrivers=%d match=%d\n",
 	      copied, ok, triggerMatching);
 	return ok;
-}
-
-// ---------------------------------------------------------------------------
-// Early property injection: the node must carry the block before matching.
-// ---------------------------------------------------------------------------
-
-static void injectionThread(void *, wait_result_t)
-{
-	// Poll from the kext start path until the IGPU nub exists. Matching for a nub
-	// runs after it is registered, so injecting on first sight is early enough;
-	// 10 s is far more than the observed time to PCI enumeration.
-	for (int i = 0; i < 600 && !gInjected; i++) {
-		IOService *dev = findIgpu();
-		if (dev) { injectProps(dev); break; }
-		IOSleep(50);
-	}
-}
-
-static void startInjection(void)
-{
-	if (gInjectionStarted) return;
-	gInjectionStarted = true;
-	thread_t th = nullptr;
-	if (kernel_thread_start(&injectionThread, nullptr, &th) == KERN_SUCCESS)
-		thread_deallocate(th);
 }
 
 // ---------------------------------------------------------------------------
@@ -626,6 +512,100 @@ extern "C" uint64_t ml_phys_read_double(uint64_t paddr);
 extern "C" void ml_phys_write_double(uint64_t paddr, uint64_t data);
 extern "C" void ml_phys_write(uint64_t paddr, uint32_t data);
 
+// ---------------------------------------------------------------------------
+// Ficha 0071: tabla de versiones (kernel + 5 kexts + tramos de X5000) y x5().
+// F71-VER-TABLE-BEGIN
+struct RceX5Span { uint32_t desde; uint32_t dist; };
+struct RceVersionRow {
+	const char *kernelUuid;
+	const char *uuid[5];
+	RceX5Span spans[9];
+	bool hasKnownPos;
+	uint64_t pos[5];
+};
+static const RceVersionRow kRceVersions[] = {
+	{
+		"28267FD5-3E1E-3686-8A1C-E73E2466FCFB",
+		{
+			"E27EFB64-DE35-3CE5-B3AB-A32218B495D3",
+			"D596268C-B01D-361D-AEF0-0FD7374A499D",
+			"98779CEA-E395-3829-A5B9-FEA1CA9E11B4",
+			"F527F501-CD46-34D0-AEB3-C8E5C8ADF2C8",
+			"EFDB8962-CD75-3157-89F9-DE07B932C0F2"
+		},
+		{ {0xaa0,0}, {0x161b8,0}, {0x40e92,0}, {0x428e4,0}, {0x44ba0,0}, {0x47394,0}, {0x4e448,0}, {0xecf06,0}, {0xecf42,0} },
+		true,
+		{ 0x431e000ULL, 0x457B000ULL, 0x4582000ULL, 0x0BF54000ULL, 0x13cae000ULL }
+	},
+	{
+		"B4B45553-ACB9-3343-AF50-9E6A8DCC48B5",
+		{
+			"C2528642-CDE8-38B1-B36C-EF555AB6EB4D",
+			"B3D29369-62DC-35C5-B095-B7CA9E847A29",
+			"EC07100C-F5AD-30B9-84EF-655DA0B543C0",
+			"992F3C3B-032A-35EA-8C1B-D6F6E7A38FCD",
+			"EFDB8962-CD75-3157-89F9-DE07B932C0F2"
+		},
+		{ {0xaa0,0}, {0x161b8,0xc}, {0x40e92,0x42}, {0x428e4,0x82}, {0x44ba0,0x84}, {0x47394,0xae}, {0x4e448,0xb0}, {0xecf06,0xb2}, {0xecf42,0xb4} },
+		false,
+		{ 0, 0, 0, 0, 0 }
+	}
+};
+static const unsigned kRceVersionCount = sizeof(kRceVersions) / sizeof(kRceVersions[0]);
+static const struct { uint64_t a, b; } kX5Forbidden[8] = {
+	{ 0x15a56ULL, 0x161b8ULL },  // AMDAccelResource::initIOSurface
+	{ 0x40c16ULL, 0x40e92ULL },  // AMDGFX9GLContext::process_DrawBuffer
+	{ 0x427d8ULL, 0x428e4ULL },  // AMDGFX9GLContext::process_SetFence
+	{ 0x44a3aULL, 0x44ba0ULL },  // AMDGFX9GLContext::process_Kprintf
+	{ 0x45ffeULL, 0x47394ULL },  // AMDGFX9CLContext::process_Compute
+	{ 0x4e192ULL, 0x4e448ULL },  // AMDHWChannel::dummyWPTRUpdateDiag
+	{ 0xecec6ULL, 0xecf06ULL },  // AMDGFX9GraphicsAcceleratorD0Ev
+	{ 0xecf3cULL, 0xecf42ULL },  // AMDHWChannelD0Ev
+};
+static int gRceVersionRow = -1;
+static int rceVersionRowForKernel(const char *ku)
+{
+	for (unsigned i = 0; i < kRceVersionCount; i++)
+		if (strncmp(ku, kRceVersions[i].kernelUuid, 37) == 0) return (int)i;
+	return -1;
+}
+static int rceFindCompleteRow(const char *ku, const char *const uu[5])
+{
+	for (unsigned i = 0; i < kRceVersionCount; i++) {
+		if (strncmp(ku, kRceVersions[i].kernelUuid, 37) != 0) continue;
+		bool all = true;
+		for (unsigned k = 0; k < 5; k++)
+			if (strncmp(uu[k], kRceVersions[i].uuid[k], 37) != 0) { all = false; break; }
+		if (all) return (int)i;
+	}
+	return -1;
+}
+static uint64_t rceX5Row(int row, uint64_t off)
+{
+	if (row < 0 || (unsigned)row >= kRceVersionCount) return 0;
+	if (off >= 0xaa0ULL && off < 0xed17eULL) {
+		for (unsigned i = 0; i < 8; i++)
+			if (off >= kX5Forbidden[i].a && off < kX5Forbidden[i].b) return 0;
+		uint64_t d = 0;
+		for (unsigned i = 0; i < 9; i++) {
+			if (off >= kRceVersions[row].spans[i].desde) d = kRceVersions[row].spans[i].dist;
+			else break;
+		}
+		return off + d;
+	}
+	if (off >= 0xed17eULL) return off;   // datos/vtables y __TEXT no-texto: sin traducir
+	return 0;
+}
+static uint64_t x5(uint64_t off) { return rceX5Row(gRceVersionRow, off); }
+// F71-VER-TABLE-END
+static uint64_t gX5000Base, gHwSvcBase, gHwLibsBase, gFbBase, gHdaBase;
+static inline uint64_t x5at(uint64_t base, uint64_t off)
+{
+	uint64_t o = x5(off);
+	return o ? base + o : 0;
+}
+static inline uint64_t hwf(uint64_t off) { return gHwLibsBase + (off - 0x4582000ULL); }
+
 // The system kernel collection (SystemKernelExtensions.kc) is mapped contiguously
 // with a single per-boot base; each kext inside it keeps a fixed offset (vmaddr)
 // from that base. Verified against the running system: AMDSupport
@@ -642,73 +622,19 @@ extern "C" void ml_phys_write(uint64_t paddr, uint32_t data);
 // type 3} and the lookup code is untouched; the table scan covers entries 0..82,
 // so the "free" slot 83 is never read and entry 0 is the one to overwrite.
 
-struct RceCollectionRef {
-	const char *identifier;
-	uint64_t    vmaddr;      // offset of that kext inside SystemKernelExtensions.kc
-};
-
-static const RceCollectionRef kCollectionRefs[] = {
-	// vmaddrs: LC_FILESET_ENTRY de apple/SystemKernelExtensions-25G342.kc (build 25G342, solo analisis local), con `otool -l`.
-	{ "com.apple.kext.AMDRadeonX5000HWServices", 0x457B000ULL },
-	{ "com.apple.kext.AMDRadeonX5000HWLibs",     0x4582000ULL },
-	{ "com.apple.kext.AMDSupport",               0x13B2C000ULL },
-	{ "com.apple.iokit.IOAcceleratorFamily2",    0x14B65000ULL },
-	{ "com.apple.driver.AGPM",                   0x13DA3000ULL },
-	// v65 (carrera de arranque): la System KC se mapea entera y de una vez (~8,6-8,8 s de uptime),
-	// pero las summaries de los kexts de AMD aparecen recien cuando cada uno se carga (~9,5-10 s) y
-	// AMDRadeonX6000Framebuffer arranca a los ~9,8 s.  Medido en recovery/v64b-bucle-20261213 y
-	// bueno-v63.log: IOGraphicsFamily es el primer kext de la MISMA coleccion que arranca y sale
-	// 0,83-0,93 s antes del framebuffer, asi que su summary adelanta la base otro tanto.  IOAudioFamily
-	// llega despues del framebuffer: sirve de refuerzo, no de atajo.
-	// vmaddrs: LC_FILESET_ENTRY de apple/SystemKernelExtensions-25G342.kc (build 25G342, solo analisis local), con `otool -l`.
-	{ "com.apple.iokit.IOGraphicsFamily",        0x14CE4000ULL },
-	{ "com.apple.iokit.IOAudioFamily",           0x14BEA000ULL },
-};
-static const unsigned kCollectionRefCount = sizeof(kCollectionRefs) / sizeof(kCollectionRefs[0]);
-// Fuente: apple/SystemKernelExtensions-25G342.kc (build 25G342, solo analisis local), comandos LC_FILESET_ENTRY vistos con `otool -l`.
-static const uint64_t kHwLibsVmaddr = 0x4582000ULL;
 static const uint64_t kHwLibsTableOff = 0x57A970ULL;
 static const uint64_t kHwLibsEntry0 = 0x0000000300001636ULL;  // device 0x1636, type 3
 
-static bool collectionBaseLooksValid(uint64_t base);
-
-static bool scanSummariesForCollection(uint64_t *outBase, const char **outWhich,
-                                       char *dbg, size_t dbgLen)
+static bool collectionBaseLooksValidWith(uint64_t base, uint64_t hwlibsVm, uint64_t fbVm)
 {
-	RceKextSummaryHeader *hdr = gLoadedKextSummaries;
-	if (!hdr || (uintptr_t)hdr < 0xFFFFFF8000000000ULL) {
-		snprintf(dbg, dbgLen, "hdr=null");
-		return false;
-	}
-	uint32_t n = hdr->numSummaries;
-	uint32_t es = hdr->entry_size;
-	if (es != kSummaryEntrySize || n == 0 || n > 1024) {
-		snprintf(dbg, dbgLen, "hdr ver=%u es=0x%x n=%u", hdr->version, es, n);
-		return false;
-	}
-	const char *table = (const char *)hdr + 0x10;
-	for (uint32_t i = 0; i < n; i++) {
-		const char *e = table + (size_t)i * es;
-		char name[65];
-		for (unsigned k = 0; k < 64; k++) name[k] = e[k];
-		name[64] = 0;
-		for (unsigned r = 0; r < kCollectionRefCount; r++) {
-			if (!hasSubstr(name, kCollectionRefs[r].identifier)) continue;
-			uint64_t addr = *(const uint64_t *)(e + kSummaryAddressOffset);
-			if (addr < 0xFFFFFF7E00000000ULL || addr >= 0xFFFFFF8100000000ULL) continue;
-			uint64_t base = addr - kCollectionRefs[r].vmaddr;
-			// v65: no basta con restar el vmaddr; se exige que la base tenga dos cabeceras
-			// Mach-O de kexts conocidos de la coleccion (ver collectionBaseLooksValid).
-			if (!collectionBaseLooksValid(base)) continue;
-			*outBase = base;
-			*outWhich = kCollectionRefs[r].identifier;
-			return true;
-		}
-	}
-	snprintf(dbg, dbgLen, "n=%u not-found", n);
-	return false;
+	if (base < 0xFFFFFF7E00000000ULL || base >= 0xFFFFFF8100000000ULL) return false;
+	if (base & 0xFFFULL) return false;
+	if (hwlibsVm < 0xFFFFFF7E00000000ULL || hwlibsVm >= 0xFFFFFF8100000000ULL) return false;
+	if (fbVm < 0xFFFFFF7E00000000ULL || fbVm >= 0xFFFFFF8100000000ULL) return false;
+	if (*(const volatile uint32_t *)(uintptr_t)hwlibsVm != 0xFEEDFACF) return false;
+	if (*(const volatile uint32_t *)(uintptr_t)fbVm != 0xFEEDFACF) return false;
+	return true;
 }
-
 // --- Framebuffer VBIOS source: readAtomBios replacement -----------------------
 //
 // On an APU there is no PCI ROM window, so AmdBiosParserHelper::readAtomBios()
@@ -736,28 +662,7 @@ public:
 };
 
 // Fuente: apple/SystemKernelExtensions-25G342.kc (build 25G342, solo analisis local), comandos LC_FILESET_ENTRY vistos con `otool -l`.
-static const uint64_t kFbCollectionVmaddr   = 0x0BF54000ULL;
 static const uint64_t kFbReadAtomBiosOffset = 0x173A2ULL;
-
-// v65: una base de la coleccion es valida si esta alineada, cae en el rango de kexts y tiene la firma
-// Mach-O de DOS kexts distintos en sus vmaddrs conocidos (HWLibs 0x4582000 y el framebuffer
-// X6000 0xBF54000).  Con esto una summary de otra coleccion (p.ej. la BootKC, que tiene su propia
-// base) o un vmaddr equivocado no se acepta y el hilo sigue esperando; leer esos dos offsets es
-// seguro porque la System KC se mapea completa antes de que aparezca cualquier summary suya.
-static bool collectionBaseLooksValid(uint64_t base)
-{
-	if (base < 0xFFFFFF7E00000000ULL || base >= 0xFFFFFF8100000000ULL) return false;
-	if (base & 0xFFFULL) return false;
-	// v65: se acotan LAS DOS direcciones derivadas, no solo la base: una summary con el mismo nombre
-	// de otra coleccion daria una base que pasa rango/alineacion y estas lecturas caerian fuera de
-	// todo mapeo (fallo de pagina en modo kernel = panic de arranque).
-	uint64_t a1 = base + kHwLibsVmaddr, a2 = base + kFbCollectionVmaddr;
-	if (a1 < 0xFFFFFF7E00000000ULL || a1 >= 0xFFFFFF8100000000ULL) return false;
-	if (a2 < 0xFFFFFF7E00000000ULL || a2 >= 0xFFFFFF8100000000ULL) return false;
-	if (*(const volatile uint32_t *)(uintptr_t)a1 != 0xFEEDFACF) return false;
-	if (*(const volatile uint32_t *)(uintptr_t)a2 != 0xFEEDFACF) return false;
-	return true;
-}
 
 static IOService *gIgpuNode;
 static volatile int gVbiosRomProp;
@@ -802,14 +707,14 @@ static void publishVbiosProperty(const uint8_t *img, unsigned long imgSize)
 
 static void analyzeVbiosImage(uint8_t *dst, unsigned long imgSize)
 {
-	int n = 0;
-	n += snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, "img=0x%lx", imgSize);
+	size_t n = 0;
+	n += (size_t)snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, "img=0x%lx", imgSize);
 	if (imgSize < 0x100) return;
 	unsigned long romOff = *(uint16_t *)(dst + 0x48);
-	n += snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " rom=0x%lx", romOff);
+	n += (size_t)snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " rom=0x%lx", romOff);
 	if (romOff + 0x4A > imgSize) return;
 	unsigned f20 = *(uint16_t *)(dst + romOff + 0x20);
-	n += snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " rev=%d.%d f20=0x%x",
+	n += (size_t)snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " rev=%d.%d f20=0x%x",
 	              dst[romOff + 2] & 0x3F, dst[romOff + 3] & 0x3F, f20);
 
 	auto looksLikeMasterTable = [&](unsigned off) -> bool {
@@ -823,7 +728,7 @@ static void analyzeVbiosImage(uint8_t *dst, unsigned long imgSize)
 		return nz >= 3;
 	};
 	bool a = looksLikeMasterTable(f20);
-	n += snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " A=%d romprop=%d", a, (int)gVbiosRomProp);
+	n += (size_t)snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " A=%d romprop=%d", a, (int)gVbiosRomProp);
 
 	// The Renoir VBIOS stores its VRAM info at master-list entry 0x1E, while Apple's parser
 	// reads entry 0x1C (0). Only read and logged here: no remap (ficha 0045).
@@ -831,37 +736,37 @@ static void analyzeVbiosImage(uint8_t *dst, unsigned long imgSize)
 	if (mdtOff && (unsigned long)mdtOff + 0x4A <= imgSize) {
 		uint16_t *list = (uint16_t *)(dst + mdtOff + 4);
 		unsigned e28 = list[28], e30 = list[30];
-		n += snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " e28=0x%x e30=0x%x", e28, e30);
+		n += (size_t)snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " e28=0x%x e30=0x%x", e28, e30);
 		// Master-data-table entries the ATOM services consume (offsets/2): asicInit
 		// 0x0C, smuInfo 0x14, pspDirectory 0x16, vramUsage 0x1A, fwInfo 0x1C,
 		// objectInfo 0x30, dcInfo 0x3A, vramInfo 0x3C. They decide which ATOM
 		// objects exist, i.e. whether the object-info/PSP patches apply.
-		if (n < (int)sizeof(gVbiosDump) - 96) {
+		if (n + 96 < sizeof(gVbiosDump)) {
 			static const unsigned idx[8] = {6, 10, 11, 13, 14, 24, 29, 30};
-			n += snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " mdt=");
+			n += (size_t)snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " mdt=");
 			for (unsigned k = 0; k < 8; k++)
-				n += snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, "%u:%x,", idx[k] * 2, list[idx[k]]);
+				n += (size_t)snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, "%u:%x,", idx[k] * 2, list[idx[k]]);
 		}
 		// Ficha 0045: sin remapeo 30->28. integratedsysteminfo es frev 1 (ficha 0044) y createVramInfo de Apple solo acepta frev 2 (x6kfb.s:101057-101058): el remapeo no tenia efecto.
 		// Ficha 0044 (solo lectura): cabecera comun de integratedsysteminfo (atomfirmware.h:232-237)
 		// y sus primeros 0x40 bytes, para decodificarla fuera segun frev/crev.
 		if (e30 != 0 && (unsigned long)e30 + 0x40 <= imgSize) {
 			const uint8_t *t = dst + e30;
-			n += snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " isi=%u/%u/%u",
+			n += (size_t)snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " isi=%u/%u/%u",
 			              (unsigned)(t[0] | (t[1] << 8)), (unsigned)t[2], (unsigned)t[3]);
-			n += snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " isiraw=");
+			n += (size_t)snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " isiraw=");
 			for (unsigned i = 0; i < 0x40; i++)
-				n += snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, "%02x", t[i]);
+				n += (size_t)snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, "%02x", t[i]);
 		} else if (e30 != 0) {
-			n += snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " isi=oob");
+			n += (size_t)snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " isi=oob");
 		}
 	}
 	// first bytes of each candidate master table for the record
 	unsigned show = f20;
 	if ((unsigned long)show + 0x20 < imgSize) {
-		n += snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " mdt=");
-		for (unsigned i = 0; i < 0x4A && n < (int)sizeof(gVbiosDump) - 4; i++)
-			n += snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, "%02x", dst[show + i]);
+		n += (size_t)snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, " mdt=");
+		for (unsigned i = 0; i < 0x4A && n + 4 < sizeof(gVbiosDump); i++)
+			n += (size_t)snprintf(gVbiosDump + n, sizeof(gVbiosDump) - n, "%02x", dst[show + i]);
 	}
 }
 
@@ -950,6 +855,10 @@ extern "C" int rcePopulateMemoryConfig(void *self)
 static bool rcePatchJump(uint64_t target, const uint8_t *stock, unsigned stockLen,
                          void *stub, char *dbg, size_t dbgLen)
 {
+	if (target < 0xFFFFFF7E00000000ULL || target >= 0xFFFFFF8100000000ULL) {
+		snprintf(dbg, dbgLen, "target 0x%llx", (unsigned long long)target);
+		return false;
+	}
 	const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)target;
 	for (unsigned i = 0; i < stockLen; i++) {
 		if (t[i] != stock[i]) {
@@ -983,6 +892,10 @@ static bool rcePatchJump(uint64_t target, const uint8_t *stock, unsigned stockLe
 static bool rcePatchBytes(uint64_t target, const uint8_t *stock, const uint8_t *repl,
                           unsigned len, char *dbg, size_t dbgLen)
 {
+	if (target < 0xFFFFFF7E00000000ULL || target >= 0xFFFFFF8100000000ULL) {
+		snprintf(dbg, dbgLen, "target 0x%llx", (unsigned long long)target);
+		return false;
+	}
 	const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)target;
 	for (unsigned i = 0; i < len; i++) {
 		if (t[i] != stock[i]) {
@@ -1035,7 +948,7 @@ static bool patchAtomDataTable(uint64_t collectionBase, char *dbg, size_t dbgLen
 	int ok = 0, fail = 0;
 	char tmp[96];
 	for (unsigned i = 0; i < sizeof(patches) / sizeof(patches[0]); i++) {
-		if (rcePatchBytes(collectionBase + kFbCollectionVmaddr + patches[i].off,
+		if (rcePatchBytes(gFbBase + patches[i].off,
 		                  patches[i].stock, patches[i].repl, patches[i].len, tmp, sizeof(tmp)))
 			ok++;
 		else {
@@ -1054,7 +967,7 @@ static bool patchFramebufferReadAtomBios(uint64_t collectionBase, char *dbg, siz
 		0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56,
 		0x41, 0x54, 0x53, 0x48, 0x83, 0xEC, 0x10, 0x49
 	};
-	uint64_t target = collectionBase + kFbCollectionVmaddr + kFbReadAtomBiosOffset;
+	uint64_t target = gFbBase + kFbReadAtomBiosOffset;
 	return rcePatchJump(target, stock, sizeof(stock), (void *)(uintptr_t)&rceReadAtomBios, dbg, dbgLen);
 }
 
@@ -1074,7 +987,7 @@ static bool patchPowerPlayPowerUp(uint64_t collectionBase, char *dbg, size_t dbg
 		0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56,
 		0x41, 0x54, 0x53, 0x48, 0x83, 0xEC, 0x10, 0x48
 	};
-	uint64_t target = collectionBase + kFbCollectionVmaddr + 0x104A0ULL;
+	uint64_t target = gFbBase + 0x104A0ULL;
 	return rcePatchJump(target, stock, sizeof(stock), (void *)(uintptr_t)&rcePowerPlayPowerUp, dbg, dbgLen);
 }
 
@@ -1084,7 +997,7 @@ static bool patchFramebufferMemoryConfig(uint64_t collectionBase, char *dbg, siz
 		0x55, 0x48, 0x89, 0xE5, 0x41, 0x56, 0x53, 0x48,
 		0x89, 0xFB, 0x48, 0x8B, 0x7F, 0x38, 0x48, 0x8B
 	};
-	uint64_t target = collectionBase + kFbCollectionVmaddr + 0x3BF12ULL;
+	uint64_t target = gFbBase + 0x3BF12ULL;
 	return rcePatchJump(target, stock, sizeof(stock), (void *)(uintptr_t)&rcePopulateMemoryConfig, dbg, dbgLen);
 }
 
@@ -1145,7 +1058,7 @@ static bool patchSmuUnsupported(uint64_t collectionBase, char *dbg, size_t dbgLe
 		0x55, 0x48, 0x89, 0xE5, 0x48, 0x8D, 0x05, 0x88,
 		0xFE, 0xFF, 0xFF, 0x48, 0x89, 0x87, 0xC8, 0x06
 	};
-	uint64_t overlay = collectionBase + kSmuDummyOverlay;
+	uint64_t overlay = hwf(kSmuDummyOverlay);
 	const volatile uint8_t *o = (const volatile uint8_t *)(uintptr_t)overlay;
 	for (unsigned i = 0; i < sizeof(overlayStock); i++) {
 		if (o[i] != overlayStock[i]) {
@@ -1176,7 +1089,7 @@ static bool patchSmuUnsupported(uint64_t collectionBase, char *dbg, size_t dbgLe
 		snprintf(dbg, dbgLen, "len=%u", n);
 		return false;
 	}
-	return rcePatchBytes(collectionBase + kSmuUnsupportedSite, stock, repl, sizeof(repl), dbg, dbgLen);
+	return rcePatchBytes(hwf(kSmuUnsupportedSite), stock, repl, sizeof(repl), dbg, dbgLen);
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,7 +1120,7 @@ static bool patchPspVersion(uint64_t collectionBase, char *dbg, size_t dbgLen)
 		0x66, 0x90,                                                 // nop
 		0xC7, 0x83, 0x94, 0x7D, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00  // mov dword [rbx+0x7d94], 5
 	};
-	if (!rcePatchBytes(collectionBase + 0x45cbe06ULL, stock, repl, sizeof(stock), dbg, dbgLen))
+	if (!rcePatchBytes(hwf(0x45cbe06ULL), stock, repl, sizeof(stock), dbg, dbgLen))
 		return false;
 
 	// Measured on the live boot (instrumented psp_sw_init): the IP info handed to the
@@ -1216,7 +1129,7 @@ static bool patchPspVersion(uint64_t collectionBase, char *dbg, size_t dbgLen)
 	// 11.0.0 backend as well; every later switch on psp+0x7d94 knows enum 5.
 	static const uint8_t stock7[10] = { 0xC7, 0x83, 0x94, 0x7D, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00 };
 	static const uint8_t repl7[10]  = { 0xC7, 0x83, 0x94, 0x7D, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00 };
-	return rcePatchBytes(collectionBase + 0x45cbebbULL, stock7, repl7, sizeof(stock7), dbg, dbgLen);
+	return rcePatchBytes(hwf(0x45cbebbULL), stock7, repl7, sizeof(stock7), dbg, dbgLen);
 }
 
 // ---------------------------------------------------------------------------
@@ -1236,7 +1149,7 @@ static volatile int    gPspStage = -1;
 static volatile int    gPspRet;
 static volatile uint32_t gPspMajor, gPspMinor, gPspRev, gPspEnum;
 
-#define HWFN(type, off) ((type)(uintptr_t)(gHwBase + (off)))
+#define HWFN(type, off) ((type)(uintptr_t)(gHwLibsBase + ((off) - 0x4582000ULL)))
 
 extern "C" int rcePspSwInit(uint8_t *h, uint8_t *out)
 {
@@ -1300,7 +1213,7 @@ static bool patchPspSwInit(uint64_t collectionBase, char *dbg, size_t dbgLen)
 		0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56,
 		0x41, 0x54, 0x53, 0x48, 0x83, 0xEC, 0x10, 0x48
 	};
-	return rcePatchJump(collectionBase + 0x45cbbf0ULL, stock, sizeof(stock),
+	return rcePatchJump(hwf(0x45cbbf0ULL), stock, sizeof(stock),
 	                    (void *)(uintptr_t)&rcePspSwInit, dbg, dbgLen);
 }
 
@@ -1347,7 +1260,7 @@ static bool patchMmQueuesSkip(uint64_t collectionBase, char *dbg, size_t dbgLen)
 	if (gNoMmSkip) { snprintf(dbg, dbgLen, "off"); return true; }
 	static const uint8_t stock[6] = { 0x85, 0xC0, 0x74, 0x34, 0x41, 0x89 };
 	static const uint8_t repl[6]  = { 0x85, 0xC0, 0xEB, 0x22, 0x41, 0x89 };
-	return rcePatchBytes(collectionBase + 0x4631873ULL, stock, repl, sizeof(stock), dbg, dbgLen);
+	return rcePatchBytes(hwf(0x4631873ULL), stock, repl, sizeof(stock), dbg, dbgLen);
 }
 
 static bool patchGcVersion(uint64_t collectionBase, char *dbg, size_t dbgLen)
@@ -1356,7 +1269,7 @@ static bool patchGcVersion(uint64_t collectionBase, char *dbg, size_t dbgLen)
 		0x55, 0x48, 0x89, 0xE5, 0x8B, 0x0F, 0x8B, 0x47,
 		0x04, 0xC1, 0xE1, 0x10, 0xC1, 0xE0, 0x08, 0x09
 	};
-	return rcePatchJump(collectionBase + 0x4588f7cULL, stock, sizeof(stock),
+	return rcePatchJump(hwf(0x4588f7cULL), stock, sizeof(stock),
 	                    (void *)(uintptr_t)&rceGcPackVersion, dbg, dbgLen);
 }
 
@@ -1482,7 +1395,7 @@ static bool patchGetIpFw(uint64_t collectionBase, char *dbg, size_t dbgLen)
 		0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56,
 		0x41, 0x55, 0x41, 0x54, 0x53, 0x50, 0x48, 0x89
 	};
-	return rcePatchJump(collectionBase + 0x462e200ULL, stock, sizeof(stock),
+	return rcePatchJump(hwf(0x462e200ULL), stock, sizeof(stock),
 	                    (void *)(uintptr_t)&rceGetIpFw, dbg, dbgLen);
 }
 
@@ -1643,8 +1556,8 @@ static bool patchPspNpFwLoadAll(uint64_t collectionBase, char *dbg, size_t dbgLe
 		0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56,
 		0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xEC
 	};
-	gNpAllCont = collectionBase + 0x45d1640ULL;
-	return rcePatchJump(collectionBase + 0x45d1634ULL, stock, sizeof(stock),
+	gNpAllCont = hwf(0x45d1640ULL);
+	return rcePatchJump(hwf(0x45d1634ULL), stock, sizeof(stock),
 	                    (void *)(uintptr_t)&rcePspNpFwLoadAll, dbg, dbgLen);
 }
 
@@ -1654,8 +1567,8 @@ static bool patchPspNpFwLoad(uint64_t collectionBase, char *dbg, size_t dbgLen)
 		0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56,
 		0x41, 0x55, 0x41, 0x54, 0x53, 0x48, 0x81, 0xEC
 	};
-	gNpFwCont = collectionBase + 0x45d20a1ULL;
-	return rcePatchJump(collectionBase + 0x45d2095ULL, stock, sizeof(stock),
+	gNpFwCont = hwf(0x45d20a1ULL);
+	return rcePatchJump(hwf(0x45d2095ULL), stock, sizeof(stock),
 	                    (void *)(uintptr_t)&rcePspNpFwLoad, dbg, dbgLen);
 }
 
@@ -1673,7 +1586,6 @@ static bool patchPspNpFwLoad(uint64_t collectionBase, char *dbg, size_t dbgLen)
 //   0x6f8c0: mov edi,0x250 (SDMA1 alloc)  ->  mov al,1 ; jmp 0x6f928 (epilogue)
 // ---------------------------------------------------------------------------
 // Fuente: apple/SystemKernelExtensions-25G342.kc (build 25G342, solo analisis local), comandos LC_FILESET_ENTRY vistos con `otool -l`.
-static const uint64_t kX5000Vmaddr = 0x431e000ULL;
 
 static bool gNoEng;    // -rceNoEng: leave Vega10's engine set (previous behaviour)
 static bool gNoSdma;   // -rceNoSdma: GFX engine only, no SDMA at all
@@ -1694,19 +1606,19 @@ static bool patchAcceleratorEngines(uint64_t collectionBase, char *dbg, size_t d
 	static const uint8_t replS[7]  = { 0xB0, 0x01, 0xE9, 0x82, 0x00, 0x00, 0x00 };
 	// verify the surrounding code too: prologue of allocateHWEngines
 	static const uint8_t prologue[8] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x56, 0x53, 0x48 };
-	const volatile uint8_t *f = (const volatile uint8_t *)(uintptr_t)(collectionBase + kX5000Vmaddr + 0x6f870ULL);
+	const volatile uint8_t *f = (const volatile uint8_t *)(uintptr_t)(gX5000Base + x5(0x6f870));
 	for (unsigned i = 0; i < sizeof(prologue); i++)
 		if (f[i] != prologue[i]) { snprintf(dbg, dbgLen, "x5k-prologue@%u", i); return false; }
 	if (gNoSdma)
-		return rcePatchBytes(collectionBase + kX5000Vmaddr + 0x6f89fULL, stockS, replS, sizeof(stockS), dbg, dbgLen);
-	if (!rcePatchBytes(collectionBase + kX5000Vmaddr + 0x6f8c0ULL, stock, repl, sizeof(stock), dbg, dbgLen))
+		return rcePatchBytes(x5at(gX5000Base, 0x6f89f), stockS, replS, sizeof(stockS), dbg, dbgLen);
+	if (!rcePatchBytes(x5at(gX5000Base, 0x6f8c0), stock, repl, sizeof(stock), dbg, dbgLen))
 		return false;
 	// AMDRTHardware::getHWChannel (0x5e61c) maps SDMA channels to engine slot (idx&1)+1,
 	// alternating SDMA0/SDMA1; Renoir only has SDMA0 (slot 1), so odd channels got NULL and
 	// createAccelChannels panicked. 0x5e655: andl $1,%ebx ; incl %ebx  ->  movl $1,%ebx
 	static const uint8_t stockC[5] = { 0x83, 0xE3, 0x01, 0xFF, 0xC3 };
 	static const uint8_t replC[5]  = { 0xBB, 0x01, 0x00, 0x00, 0x00 };
-	return rcePatchBytes(collectionBase + kX5000Vmaddr + 0x5e655ULL, stockC, replC, sizeof(stockC), dbg, dbgLen);
+	return rcePatchBytes(x5at(gX5000Base, 0x5e655), stockC, replC, sizeof(stockC), dbg, dbgLen);
 }
 
 // AMDRadeonX5000_AMDGraphicsAccelerator::start (0xdc2) on failure calls stop(), which frees
@@ -1726,13 +1638,13 @@ static bool gUvdCap;
 static bool patchNoUvdCap(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (gUvdCap) { snprintf(dbg, dbgLen, "off"); return true; }
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	static const uint8_t s1[8] = { 0xB0, 0x01, 0x88, 0x83, 0xB4, 0x00, 0x00, 0x00 };
 	static const uint8_t r1[8] = { 0xB0, 0x01, 0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00 };
-	if (!rcePatchBytes(x + 0x63320ULL, s1, r1, sizeof(s1), dbg, dbgLen)) return false;
+	if (!rcePatchBytes(x5at(x, 0x63320), s1, r1, sizeof(s1), dbg, dbgLen)) return false;
 	static const uint8_t s2[6] = { 0x0F, 0x84, 0xA2, 0x00, 0x00, 0x00 };
 	static const uint8_t r2[6] = { 0xE9, 0x18, 0x01, 0x00, 0x00, 0x90 };
-	return rcePatchBytes(x + 0x1121ULL, s2, r2, sizeof(s2), dbg, dbgLen);
+	return rcePatchBytes(x5at(x, 0x1121), s2, r2, sizeof(s2), dbg, dbgLen);
 }
 
 // ---------------------------------------------------------------------------
@@ -1783,7 +1695,7 @@ extern "C" bool rceFindDeviceAsicCaps(uint8_t *cb)
 static bool patchDcAsicCaps(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (gNoDcCaps) { snprintf(dbg, dbgLen, "off"); return true; }
-	const uint64_t fb = collectionBase + kFbCollectionVmaddr;
+	const uint64_t fb = gFbBase;
 	const volatile uint32_t *vega = (const volatile uint32_t *)(uintptr_t)(fb + 0x2883c0ULL);
 	if (vega[0] != 0x00800005U) { snprintf(dbg, dbgLen, "vegacaps=0x%x", vega[0]); return false; }
 	for (unsigned i = 0; i < 16; i++) gRenoirCaps[i] = vega[i];
@@ -1830,10 +1742,10 @@ __asm__(
 	"1:	jmp _rceVmptNull\n");
 static bool patchEndVmptTrap(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	static const uint8_t stock[12] = { 0x55, 0x48, 0x89, 0xE5, 0x53, 0x50, 0x48, 0x89, 0xFB, 0x48, 0x8B, 0x7F };
-	gEndVmptCont = x + 0x58ab5ULL;
-	return rcePatchJump(x + 0x58aa8ULL, stock, sizeof(stock), (void *)(uintptr_t)&rceEndVmpt, dbg, dbgLen);
+	gEndVmptCont = x5at(x, 0x58ab5);
+	return rcePatchJump(x5at(x, 0x58aa8), stock, sizeof(stock), (void *)(uintptr_t)&rceEndVmpt, dbg, dbgLen);
 }
 
 // ---------------------------------------------------------------------------
@@ -1848,11 +1760,11 @@ static bool gTwoSdma;
 static bool patchStartOneSdma(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (gTwoSdma) { snprintf(dbg, dbgLen, "off"); return true; }
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	static const uint8_t s1[4] = { 0x49, 0x83, 0xF9, 0x02 }, r1[4] = { 0x49, 0x83, 0xF9, 0x01 };
 	static const uint8_t s2[4] = { 0x49, 0x83, 0xFE, 0x02 }, r2[4] = { 0x49, 0x83, 0xFE, 0x01 };
-	if (!rcePatchBytes(x + 0x73187ULL, s1, r1, 4, dbg, dbgLen)) return false;
-	return rcePatchBytes(x + 0x731e6ULL, s2, r2, 4, dbg, dbgLen);
+	if (!rcePatchBytes(x5at(x, 0x73187), s1, r1, 4, dbg, dbgLen)) return false;
+	return rcePatchBytes(x5at(x, 0x731e6), s2, r2, 4, dbg, dbgLen);
 }
 
 // ---------------------------------------------------------------------------
@@ -1896,8 +1808,8 @@ extern "C" uint64_t rceMec(void *obj, void *req, void *out)
 static bool patchMecProbe(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	static const uint8_t stock[12] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x49 };
-	gMecCont = collectionBase + 0x47af23dULL;
-	return rcePatchJump(collectionBase + 0x47af22fULL, stock, sizeof(stock), (void *)(uintptr_t)&rceMec, dbg, dbgLen);
+	gMecCont = hwf(0x47af23dULL);
+	return rcePatchJump(hwf(0x47af22fULL), stock, sizeof(stock), (void *)(uintptr_t)&rceMec, dbg, dbgLen);
 }
 
 // ---------------------------------------------------------------------------
@@ -1920,7 +1832,7 @@ static bool patchSdmaFamily(uint64_t collectionBase, char *dbg, size_t dbgLen)
 	                                   0x0F, 0x85, 0x8A, 0x01, 0x00, 0x00 };
 	static const uint8_t repl[17]  = { 0x31, 0xF6, 0xBF, 0x01, 0x00, 0x00, 0x00, 0xE9, 0x01, 0x03, 0x00, 0x00,
 	                                   0x90, 0x90, 0x90, 0x90, 0x90 };
-	return rcePatchBytes(collectionBase + 0x47fa530ULL, stock, repl, sizeof(stock), dbg, dbgLen);
+	return rcePatchBytes(hwf(0x47fa530ULL), stock, repl, sizeof(stock), dbg, dbgLen);
 }
 
 // ---------------------------------------------------------------------------
@@ -1939,7 +1851,7 @@ static bool patchNoSdmaPageQueue(uint64_t collectionBase, char *dbg, size_t dbgL
 	if (gPageQ) { snprintf(dbg, dbgLen, "off"); return true; }
 	static const uint8_t stock[10] = { 0xC7, 0x83, 0xBC, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x01 };
 	static const uint8_t repl[10]  = { 0xC7, 0x83, 0xBC, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 };
-	return rcePatchBytes(collectionBase + kX5000Vmaddr + 0x6f85eULL, stock, repl, sizeof(stock), dbg, dbgLen);
+	return rcePatchBytes(x5at(gX5000Base, 0x6f85e), stock, repl, sizeof(stock), dbg, dbgLen);
 }
 
 // ---------------------------------------------------------------------------
@@ -1989,10 +1901,10 @@ extern "C" uint64_t rceVic(void *t, uint32_t *dst, const void *range, const uint
 }
 static bool patchGcInvWait(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	static const uint8_t s12[12] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54 };
-	gVicCont = x + 0x6c0daULL + 12;
-	return rcePatchJump(x + 0x6c0daULL, s12, 12, (void *)(uintptr_t)&rceVic, dbg, dbgLen);
+	gVicCont = x5at(x, 0x6c0e6ULL);
+	return rcePatchJump(x5at(x, 0x6c0da), s12, 12, (void *)(uintptr_t)&rceVic, dbg, dbgLen);
 }
 
 // ---------------------------------------------------------------------------
@@ -2036,14 +1948,14 @@ extern "C" uint32_t rceVmp(void *self, uint32_t *dst, const void *info)
 static bool patchVmpPoll(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (gNoVmpPoll) { snprintf(dbg, dbgLen, "off"); return true; }
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	// Prólogo exacto: pushq %rbp; movq %rsp,%rbp; pushq %r15; pushq %r14; pushq %rbx; subq $0x58,%rsp
 	// (13 bytes, continuación 0x6bf5d). El salto cubre 12; el byte 13 se verifica aparte.
 	static const uint8_t s12[12] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x83, 0xEC };
-	const volatile uint8_t *b13 = (const volatile uint8_t *)(uintptr_t)(x + 0x6bf50ULL + 12);
+	const volatile uint8_t *b13 = (const volatile uint8_t *)(uintptr_t)(x + x5(0x6bf50ULL) + 12);
 	if (b13[0] != 0x58) { snprintf(dbg, dbgLen, "b13=0x%02x", b13[0]); return false; }
-	gVmpCont = x + 0x6bf50ULL + 13;
-	return rcePatchJump(x + 0x6bf50ULL, s12, 12, (void *)(uintptr_t)&rceVmp, dbg, dbgLen);
+	gVmpCont = x5at(x, 0x6bf5dULL);
+	return rcePatchJump(x5at(x, 0x6bf50), s12, 12, (void *)(uintptr_t)&rceVmp, dbg, dbgLen);
 }
 
 // ---------------------------------------------------------------------------
@@ -2058,14 +1970,14 @@ static bool gAllowGfxOff;
 static bool patchNoGfxOff(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (gAllowGfxOff) { snprintf(dbg, dbgLen, "off"); return true; }
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	static const uint8_t enStock[8] = { 0xF6, 0x87, 0xB8, 0x06, 0x02, 0x00, 0x01, 0x74 };
 	static const uint8_t enRepl[8]  = { 0xC3, 0x87, 0xB8, 0x06, 0x02, 0x00, 0x01, 0x74 };
 	static const uint8_t tmStock[3] = { 0x74, 0x13, 0xC6 };
 	static const uint8_t tmRepl[3]  = { 0xEB, 0x13, 0xC6 };
 	char d1[64], d2[64];
-	bool a = rcePatchBytes(x + 0x5eb26ULL, enStock, enRepl, sizeof(enStock), d1, sizeof(d1));
-	bool b = rcePatchBytes(x + 0x6531fULL, tmStock, tmRepl, sizeof(tmStock), d2, sizeof(d2));
+	bool a = rcePatchBytes(x5at(x, 0x5eb26), enStock, enRepl, sizeof(enStock), d1, sizeof(d1));
+	bool b = rcePatchBytes(x5at(x, 0x6531f), tmStock, tmRepl, sizeof(tmStock), d2, sizeof(d2));
 	snprintf(dbg, dbgLen, "en=%s tm=%s", a ? "ok" : d1, b ? "ok" : d2);
 	return a && b;
 }
@@ -2096,27 +2008,7 @@ static volatile uint32_t gAgpTop, gAgpBot;       // ventana AGP calculada por ag
 static volatile uint32_t gWakeCalls, gWakeSeq, gWakeT, gWakeResp, gWakeRew;
 static volatile uint32_t gWakePre[8], gWakePost[8];
 static volatile int gSleeping;
-// ficha 0036: sonda -rceReposoProbe (OFF por defecto). En las rutas calientes SOLO incrementos atomicos y el
-// mach_absolute_time de la primera vez; la publicacion la hace reposoProbeThread (sin log/locks/NVRAM/MMIO aqui).
-static bool gReposoProbe;
 static bool gSleepNoBlock;                 // -rceNoSleepNoBlock lo apaga (ficha 0037; ON por defecto)
-static volatile uint32_t gRepCntCf[12];
-static volatile uint64_t gRepFirstCf[12];
-static volatile uint32_t gRepCntCtxRep, gRepCntCtxSleep, gRepCntGate, gRepCntGateSleep;
-static volatile uint64_t gRepFirstCtxRep, gRepFirstCtxSleep, gRepFirstGate, gRepFirstGateSleep;
-static volatile uint64_t gRepWillTicks;
-enum { RP_S_IH, RP_S_TLB, RP_S_HDMI, RP_S_DSP1, RP_S_DSP2, RP_S_FIX, RP_S_VBL, RP_S_TXN1, RP_S_TXN2, RP_S_PAN,
-       RP_S_PTX, RP_S_PDC, RP_S_PMB, RP_S_CP, RP_S_TS, RP_S_TSW, RP_S_TSB, RP_S_IRQ, RP_S_WK, RP_S_WKR, RP_S_WP,
-       RP_S_N };
-static volatile uint32_t gRepCntSite[RP_S_N];
-static volatile uint64_t gRepFirstSite[RP_S_N];
-static inline void repHit(volatile uint32_t *c, volatile uint64_t *f)
-{
-	if (!gReposoProbe) return;
-	uint32_t n = __atomic_add_fetch(c, 1u, __ATOMIC_RELAXED);
-	if (n == 1u) __atomic_store_n(f, mach_absolute_time(), __ATOMIC_RELAXED);
-}
-static inline void repSite(unsigned s) { repHit(&gRepCntSite[s], &gRepFirstSite[s]); }
 // v58: -rceNoPmWake apaga todo lo de energia SMU; -rceNoPmClk solo el SetHardMinGfxClk. gWakeEpoch pasa a 1 en
 // el primer despertar (boot = 0, sin cambios). Con GFXOFF activo no se leen registros GC (0x2000-0x34BF y
 // 0xA000-0xFFFF; el DCN 0x34C0+ es otro IP) hasta confirmar estado==2 (SMUIO 0x168C8, fuera de GC).
@@ -2136,6 +2028,8 @@ static inline bool gcReadable(volatile uint32_t *r)
 static void *volatile gIhRingTab[3];
 static volatile uint32_t gIhReEn, gIhEn[5];
 static volatile int gWakePoll;
+// Ficha 0070: vueltas que escribieron de verdad en la GPU o en el nodo (props VRAM, AGP, interrupciones, SDMA).
+static volatile uint32_t gP70Esc;
 // Reescribe la ventana AGP de ambos hubs (misma condicion y orden que el hilo de arranque).
 // Devuelve cuantos hubs reescribio; mask (opcional) marca cuales. Salta el hub si lee 0xffffffff.
 static unsigned agpApply(volatile uint32_t *r, uint32_t top, uint32_t bot, unsigned *mask = nullptr)
@@ -2156,6 +2050,7 @@ static unsigned agpApply(volatile uint32_t *r, uint32_t top, uint32_t bot, unsig
 			if (mask) *mask |= 1u << h;
 		}
 	}
+	if (n) __atomic_fetch_add(&gP70Esc, 1u, __ATOMIC_RELAXED);
 	return n;
 }
 extern "C" uint64_t rceSdmaReset(void *self, uint32_t ring, uint32_t *out)
@@ -2187,475 +2082,21 @@ extern "C" uint64_t rceHmInit(void *self)
 }
 static bool patchSdmaResetFix(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	static const uint8_t rst[12] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50, 0x49, 0x89 };
 	static const uint8_t hwr[12] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54 };
 	static const uint8_t hmi[14] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x56, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x89, 0xFB };
-	const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)(x + 0x51818);
+	const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)(x + x5(0x51818ULL));
 	for (unsigned k = 0; k < 12; k++) if (t[k] != hwr[k]) { snprintf(dbg, dbgLen, "stock 51818"); return false; }
 	char d[64];
-	gHmInitCont = x + 0x53382ULL + 14;
-	bool hm = rcePatchJump(x + 0x53382ULL, hmi, 14, (void *)(uintptr_t)&rceHmInit, d, sizeof(d));
+	gHmInitCont = x5at(x, 0x53390ULL);
+	bool hm = rcePatchJump(x5at(x, 0x53382), hmi, 14, (void *)(uintptr_t)&rceHmInit, d, sizeof(d));
 	if (gNoSdmaRstFix) { snprintf(dbg, dbgLen, "rst=off hm=%s", hm ? "ok" : d); return hm; }
-	gHwEngineReset = x + 0x51818ULL;
+	gHwEngineReset = x5at(x, 0x51818);
 	char d2[64];
-	bool rs = rcePatchJump(x + 0x6d458ULL, rst, 12, (void *)(uintptr_t)&rceSdmaReset, d2, sizeof(d2));
+	bool rs = rcePatchJump(x5at(x, 0x6d458), rst, 12, (void *)(uintptr_t)&rceSdmaReset, d2, sizeof(d2));
 	snprintf(dbg, dbgLen, "rst=%s hm=%s", rs ? "ok" : d2, hm ? "ok" : d);
 	return rs && hm;
-}
-
-// ---------------------------------------------------------------------------
-// ficha 0049: sonda de SOLO LECTURA "quien pide los 27 525 120 B de X5000" (boot-arg -rce49; sin el, nada de esto se instala).
-// Siete enganches (E7 anadido en la ficha 0050) con trampolin "Orig" (repite el prologo exacto y salta a prologo+len); los wrappers llaman siempre al original con
-// los mismos argumentos y devuelven su rax sin tocarlo. Sin IOLog/locks/alloc en los wrappers: solo __atomic_* y arreglos estaticos.
-// Un hilo (p49Thread) publica en IGPU cada 2 s si algo cambio (sin NVRAM). Todo little-endian.
-//   E1 X5000 0x53d94 AMDHWMemory::allocateLargeBlocks   E2 X5000 0x39cc6 AMDAccelVidMemory::allocPhysical
-//   E3 X5000 0x5750  allocateGlobalTempBuffer            E4 X5000 0x5401a AMDHWMemory::reserve
-//   E5 IOAccelF2 0x277ba IOAccelResource2::fallback      E6 IOAccelF2 0x27486 prepareInTaskWithOption
-//   E7 IOAccelF2 0x52754 IOAccelMemoryMap::prepare (ficha 0050; 13 B copiados, salto a 0x52761)
-// E5-E7 se instalan en patch49InstallAcc(), justo antes de gAccPatchesDone (el acelerador de X5000 espera ese flag), esperando
-// (max 8 s, sondeo de 20 ms, solo con -rce49) a que el resumen de kexts tenga IOAcceleratorFamily2. Sin base: estado 2 y no se toca nada.
-// Propiedades:
-//  renoirlab-0049-state : u64[9] = [0..5] estado E1..E6 (0 no pedido, 1 puesto, 2 bytes distintos/sin base), [6] base X5000,
-//                         [7] base IOAccelF2 (0 si no aparecio), [8] estado E7 (ficha 0050; antes u64[8], posiciones 0..7 sin cambios).
-//  renoirlab-0049-cnt   : u64[P49_N] en el orden del enum P49C_* (abajo).
-//  renoirlab-0049-lb    : n registros de 192 B (E1, fallos de 27525120 B; max 64): u64 t(mach_absolute_time) | u32 seq (1..) | u32 pid |
-//                         char name[16] | u64 size, align, limit(r8) | u32 orig, type | u64 d0([this+0xd0]), d8([+0xd8]), e8([+0xe8]) (antes) |
-//                         u32 marcas (bit0: hilo dentro de E3; bit1: fallo previo y e8<=size y d8<=size) | u32 0 | u64 chain[12] (retornos).
-//                         Ficha 0050: el registro pasa de 144 a 192 B (chain 6 -> 12; mismas comprobaciones de pila).
-//  renoirlab-0049-ap    : n entradas de 32 B (E2, [this+0x40]==27525120; max 8): u32 flags([+0x128]), orig([+0x12c]), type([+0x130]), 0 | u64 llamadas, fallos.
-//  renoirlab-0049-gtb   : u64 llamadas totales E3, n27, null27, nregs | 4 x {u64 llamador, u64 cuenta} | nregs x 80 B (E3, size==27525120; max 16):
-//                         u64 t | u32 seq | u32 pid | char name[16] | u64 task, shared | u32 type, align, size, f268 ([[shared+0x88]+0x268]&1;
-//                         0xFFFFFFFF sin shared o type>1, 0xFFFFFFFE puntero no valido) | u64 resultado, llamador.
-//  renoirlab-0049-rsv   : n regs de 48 B (E4, las 32 primeras llamadas; max 32): u64 this, off, size | u32 fixed, orig | u64 llamador, resultado.
-//  renoirlab-0049-mp    : (E7, ficha 0050) u64 llamadas E7, fallos E7 (cualquier tamano), fallos con mem[+0x40]==27525120, nregs |
-//                         8 x {u64 llamador (retorno de prepare), u64 cuenta} (fallos de 27525120 B) | nregs x 152 B (max 16, los 16 primeros fallos de 27525120 B):
-//                         u64 t | u32 seq | u32 pid | char name[16] | u64 this, mem([this+0x18]), llamador | u64 chain[12] (retornos).
-//                         Cabecera = 32 B, tabla = 128 B, registros desde el byte 160.
-//  renoirlab-0049-hm    : u64[3] = [gHwMem+0x40], [+0x48], [+0x50] (solo si gHwMem ya existe).
-// ---------------------------------------------------------------------------
-static bool gProbe49;
-static volatile bool gAcStartGo;   // ficha 0050: rceAcStart ya salio de su espera (X5000 puede ejecutar)
-enum {
-	P49C_LB_CALL, P49C_LB_RET0, P49C_LB_FAIL, P49C_LB_27, P49C_LB_FAIL27, P49C_LB_REC27, P49C_LB_DROP, P49C_LB_FAIL27_E3,
-	P49C_AP_CALL, P49C_AP_27, P49C_AP_FAIL27, P49C_AP_OVF,
-	P49C_GT_CALL, P49C_GT_NULL, P49C_GT_27, P49C_GT_NULL27, P49C_GT_CALLER_OVF, P49C_GT_DROP,
-	P49C_RS_CALL, P49C_RS_FIXED_N, P49C_RS_FIXED_SUM, P49C_RS_DROP,
-	P49C_FB_ENTER, P49C_FB_TRUE, P49C_PN_CALL, P49C_PN_NULL,
-	P49C_MP_CALL, P49C_MP_FAIL, P49C_MP_FAIL27, P49C_MP_CALLER_OVF, P49C_MP_DROP,   // ficha 0050 (E7), al final
-	P49_N
-};
-#define P49_BIG 27525120ULL
-#define P49INC(i) __atomic_fetch_add(&gP49c[i], 1, __ATOMIC_RELAXED)
-static uint64_t gP49c[P49_N];
-static uint64_t gP49St[9];
-static uint64_t gP49Thr[8];          // hilos dentro de E3 (thread_t)
-static uint32_t gP49LastFail27;
-
-struct P49Lb { uint64_t t; uint32_t seq, pid; char name[16]; uint64_t size, align, limit; uint32_t orig, type;
-	uint64_t d0, d8, e8; uint32_t marcas, z; uint64_t chain[12]; };
-static_assert(sizeof(P49Lb) == 192, "P49Lb");
-struct P49Ap { uint32_t flags, orig, type, z; uint64_t calls, fails; };
-static_assert(sizeof(P49Ap) == 32, "P49Ap");
-struct P49Gt { uint64_t t; uint32_t seq, pid; char name[16]; uint64_t task, shared; uint32_t type, align, size, f268; uint64_t res, caller; };
-static_assert(sizeof(P49Gt) == 80, "P49Gt");
-struct P49Rs { uint64_t self, off, size; uint32_t fixed, orig; uint64_t caller, res; };
-static_assert(sizeof(P49Rs) == 48, "P49Rs");
-struct P49Mp { uint64_t t; uint32_t seq, pid; char name[16]; uint64_t self, mem, caller; uint64_t chain[12]; };
-static_assert(sizeof(P49Mp) == 152, "P49Mp");
-static P49Lb gP49Lb[64];   static uint32_t gP49LbRdy[64];   static uint32_t gP49LbN;
-static P49Ap gP49Ap[8];    static uint32_t gP49ApRdy[8];    static uint32_t gP49ApN;
-static P49Gt gP49Gt[16];   static uint32_t gP49GtRdy[16];   static uint32_t gP49GtN;
-static P49Rs gP49Rs[32];   static uint32_t gP49RsRdy[32];   static uint32_t gP49RsN;
-static uint64_t gP49Caller[4], gP49CallerN[4];
-static P49Mp gP49Mp[16];   static uint32_t gP49MpRdy[16];   static uint32_t gP49MpN;
-static uint64_t gP49MpCaller[8], gP49MpCallerN[8];
-
-extern "C" uint64_t gP49C1, gP49C2, gP49C3, gP49C4, gP49C5, gP49C6, gP49C7;
-uint64_t gP49C1, gP49C2, gP49C3, gP49C4, gP49C5, gP49C6, gP49C7;
-extern "C" uint64_t rce49LbOrig(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-extern "C" uint64_t rce49ApOrig(void *);
-extern "C" uint64_t rce49GtbOrig(void *, void *, void *, uint64_t, uint64_t, uint64_t);
-extern "C" uint64_t rce49RsvOrig(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-extern "C" uint64_t rce49FbOrig(void *);
-extern "C" uint64_t rce49PnOrig(void *, void *, uint64_t);
-extern "C" uint64_t rce49MpOrig(void *);
-__asm__(
-	".text\n"
-	".globl _rce49LbOrig\n_rce49LbOrig:\n"
-	"	pushq %rbp\n movq %rsp, %rbp\n pushq %r15\n pushq %r14\n pushq %r13\n pushq %r12\n"
-	"	jmpq *_gP49C1(%rip)\n"
-	".globl _rce49ApOrig\n_rce49ApOrig:\n"
-	"	pushq %rbp\n movq %rsp, %rbp\n pushq %r15\n pushq %r14\n pushq %r13\n pushq %r12\n"
-	"	jmpq *_gP49C2(%rip)\n"
-	".globl _rce49GtbOrig\n_rce49GtbOrig:\n"
-	"	pushq %rbp\n movq %rsp, %rbp\n pushq %r15\n pushq %r14\n pushq %r13\n pushq %r12\n"
-	"	jmpq *_gP49C3(%rip)\n"
-	".globl _rce49RsvOrig\n_rce49RsvOrig:\n"
-	"	pushq %rbp\n movq %rsp, %rbp\n pushq %r15\n pushq %r14\n pushq %r13\n pushq %r12\n"
-	"	jmpq *_gP49C4(%rip)\n"
-	".globl _rce49FbOrig\n_rce49FbOrig:\n"
-	"	pushq %rbp\n movq %rsp, %rbp\n pushq %r14\n pushq %rbx\n subq $0x10, %rsp\n movq %rdi, %rbx\n"
-	"	jmpq *_gP49C5(%rip)\n"
-	".globl _rce49PnOrig\n_rce49PnOrig:\n"
-	"	pushq %rbp\n movq %rsp, %rbp\n pushq %r15\n pushq %r14\n pushq %r13\n pushq %r12\n"
-	"	jmpq *_gP49C6(%rip)\n"
-	// E7 IOAccelMemoryMap::prepare 0x52754: 55 | 48 89 e5 | 53 | 50 | 48 89 fb | 48 8d 77 0c (13 B, sin %rip); sigue en 0x52761
-	".globl _rce49MpOrig\n_rce49MpOrig:\n"
-	"	pushq %rbp\n movq %rsp, %rbp\n pushq %rbx\n pushq %rax\n movq %rdi, %rbx\n leaq 0xc(%rdi), %rsi\n"
-	"	jmpq *_gP49C7(%rip)\n");
-
-// Cadena de marcos de rbp (hasta n retornos), solo dentro de la pila del propio hilo (regla 6 de la ficha 0049).
-// always_inline: __builtin_frame_address(0) es el marco del wrapper que la usa.
-static inline __attribute__((always_inline)) void p49Chain(uint64_t *out, unsigned n)
-{
-	volatile uint64_t loc = 0;
-	uint64_t sp = (uint64_t)(uintptr_t)&loc;
-	uint64_t top = ((sp - 0x1000ULL) & ~0x3FFFULL) + 0x5000ULL;
-	uint64_t fp = (uint64_t)(uintptr_t)__builtin_frame_address(0);
-	for (unsigned i = 0; i < n; i++) {
-		if ((fp & 7) || sp > fp || fp + 16 > top) break;
-		out[i] = *(volatile const uint64_t *)(uintptr_t)(fp + 8);
-		uint64_t nfp = *(volatile const uint64_t *)(uintptr_t)fp;
-		if (nfp <= fp) break;
-		fp = nfp;
-	}
-}
-
-// E1: AMDHWMemory::allocateLargeBlocks(this, elem, size, align, limit, orig, type[pila], bool[pila]) -> bool
-extern "C" __attribute__((noinline)) uint64_t rce49Lb(void *self, uint64_t elem, uint64_t size, uint64_t align,
-                                                    uint64_t limit, uint64_t orig, uint64_t type, uint64_t flag)
-{
-	const uint8_t *o = (const uint8_t *)self;
-	uint64_t d0 = *(volatile const uint64_t *)(o + 0xd0), d8 = *(volatile const uint64_t *)(o + 0xd8),
-	         e8 = *(volatile const uint64_t *)(o + 0xe8);
-	uint64_t r = rce49LbOrig(self, elem, size, align, limit, orig, type, flag);
-	uint64_t d0b = *(volatile const uint64_t *)(o + 0xd0);
-	bool fail = d0b > d0;
-	P49INC(P49C_LB_CALL);
-	if ((uint8_t)r == 0) P49INC(P49C_LB_RET0);
-	if (fail) P49INC(P49C_LB_FAIL);
-	if (size != P49_BIG) return r;
-	P49INC(P49C_LB_27);
-	if (!fail) {
-		if (__atomic_exchange_n(&gP49LastFail27, 0, __ATOMIC_RELAXED)) P49INC(P49C_LB_REC27);
-		return r;
-	}
-	P49INC(P49C_LB_FAIL27);
-	__atomic_store_n(&gP49LastFail27, 1, __ATOMIC_RELAXED);
-	uint32_t idx = __atomic_fetch_add(&gP49LbN, 1, __ATOMIC_RELAXED);
-	if (idx >= 64) { P49INC(P49C_LB_DROP); return r; }
-	P49Lb *g = &gP49Lb[idx];
-	g->t = mach_absolute_time();
-	g->seq = idx + 1;
-	g->pid = (uint32_t)proc_selfpid();
-	proc_selfname(g->name, 16);
-	g->size = size; g->align = align; g->limit = limit;
-	g->orig = (uint32_t)orig; g->type = (uint32_t)type;
-	g->d0 = d0; g->d8 = d8; g->e8 = e8;
-	uint32_t m = 0;
-	uintptr_t th = (uintptr_t)current_thread();
-	for (unsigned i = 0; i < 8; i++) if (__atomic_load_n(&gP49Thr[i], __ATOMIC_RELAXED) == th) { m |= 1; break; }
-	if (m & 1) P49INC(P49C_LB_FAIL27_E3);
-	if (d0 != 0 && e8 <= size && d8 <= size) m |= 2;
-	g->marcas = m; g->z = 0;
-	p49Chain(g->chain, 12);   // ficha 0050: 12 marcos (antes 6)
-	__atomic_store_n(&gP49LbRdy[idx], 1, __ATOMIC_RELEASE);
-	return r;
-}
-
-// E2: AMDAccelVidMemory::allocPhysical(this) -> bool
-extern "C" __attribute__((noinline)) uint64_t rce49Ap(void *self)
-{
-	const uint8_t *o = (const uint8_t *)self;
-	bool big = *(volatile const uint64_t *)(o + 0x40) == P49_BIG;
-	uint32_t f = 0, org = 0, ty = 0;
-	if (big) {
-		f = *(volatile const uint32_t *)(o + 0x128); org = *(volatile const uint32_t *)(o + 0x12c);
-		ty = *(volatile const uint32_t *)(o + 0x130);
-	}
-	uint64_t r = rce49ApOrig(self);
-	P49INC(P49C_AP_CALL);
-	if (!big) return r;
-	P49INC(P49C_AP_27);
-	bool fail = (uint8_t)r == 0;
-	if (fail) P49INC(P49C_AP_FAIL27);
-	P49Ap *e = nullptr;
-	uint32_t n = __atomic_load_n(&gP49ApN, __ATOMIC_ACQUIRE);
-	if (n > 8) n = 8;
-	for (uint32_t i = 0; i < n; i++) {
-		if (__atomic_load_n(&gP49ApRdy[i], __ATOMIC_ACQUIRE) && gP49Ap[i].flags == f && gP49Ap[i].orig == org && gP49Ap[i].type == ty) { e = &gP49Ap[i]; break; }
-	}
-	if (!e) {
-		uint32_t idx = __atomic_fetch_add(&gP49ApN, 1, __ATOMIC_RELAXED);
-		if (idx >= 8) { P49INC(P49C_AP_OVF); return r; }
-		e = &gP49Ap[idx];
-		e->flags = f; e->orig = org; e->type = ty; e->z = 0;
-		__atomic_store_n(&gP49ApRdy[idx], 1, __ATOMIC_RELEASE);
-	}
-	__atomic_fetch_add(&e->calls, 1, __ATOMIC_RELAXED);
-	if (fail) __atomic_fetch_add(&e->fails, 1, __ATOMIC_RELAXED);
-	return r;
-}
-
-// E3: AMDGraphicsAccelerator::allocateGlobalTempBuffer(this, task, shared, type, align, size) -> puntero
-extern "C" __attribute__((noinline)) uint64_t rce49Gtb(void *self, void *task, void *shared, uint64_t type, uint64_t align, uint64_t size)
-{
-	uint64_t caller = (uint64_t)(uintptr_t)__builtin_return_address(0);
-	bool big = (uint32_t)size == (uint32_t)P49_BIG;
-	uint32_t f268 = 0xFFFFFFFFu;
-	if (big && shared && (uint32_t)type <= 1) {
-		uint64_t p = *(volatile const uint64_t *)((const uint8_t *)shared + 0x88);
-		f268 = (p >= 0xFFFFFF8000000000ULL) ? (uint32_t)(*(volatile const uint8_t *)(uintptr_t)(p + 0x268) & 1) : 0xFFFFFFFEu;
-	}
-	int slot = -1;
-	uintptr_t th = (uintptr_t)current_thread();
-	for (unsigned i = 0; i < 8; i++) {
-		uint64_t z = 0;
-		if (__atomic_compare_exchange_n(&gP49Thr[i], &z, (uint64_t)th, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) { slot = (int)i; break; }
-	}
-	uint64_t r = rce49GtbOrig(self, task, shared, type, align, size);
-	if (slot >= 0) __atomic_store_n(&gP49Thr[slot], 0, __ATOMIC_RELEASE);
-	P49INC(P49C_GT_CALL);
-	if (r == 0) P49INC(P49C_GT_NULL);
-	if (!big) return r;
-	P49INC(P49C_GT_27);
-	if (r == 0) P49INC(P49C_GT_NULL27);
-	bool seen = false;
-	for (unsigned i = 0; i < 4; i++) {
-		uint64_t c = __atomic_load_n(&gP49Caller[i], __ATOMIC_RELAXED);
-		if (c == 0) {
-			uint64_t z = 0;
-			__atomic_compare_exchange_n(&gP49Caller[i], &z, caller, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-			c = __atomic_load_n(&gP49Caller[i], __ATOMIC_RELAXED);
-		}
-		if (c == caller) { __atomic_fetch_add(&gP49CallerN[i], 1, __ATOMIC_RELAXED); seen = true; break; }
-	}
-	if (!seen) P49INC(P49C_GT_CALLER_OVF);
-	uint32_t idx = __atomic_fetch_add(&gP49GtN, 1, __ATOMIC_RELAXED);
-	if (idx >= 16) { P49INC(P49C_GT_DROP); return r; }
-	P49Gt *g = &gP49Gt[idx];
-	g->t = mach_absolute_time();
-	g->seq = idx + 1;
-	g->pid = (uint32_t)proc_selfpid();
-	proc_selfname(g->name, 16);
-	g->task = (uint64_t)(uintptr_t)task; g->shared = (uint64_t)(uintptr_t)shared;
-	g->type = (uint32_t)type; g->align = (uint32_t)align; g->size = (uint32_t)size; g->f268 = f268;
-	g->res = r; g->caller = caller;
-	__atomic_store_n(&gP49GtRdy[idx], 1, __ATOMIC_RELEASE);
-	return r;
-}
-
-// E4: AMDHWMemory::reserve(this, elem, off, size, fixed, orig) -> bool
-extern "C" __attribute__((noinline)) uint64_t rce49Rsv(void *self, uint64_t elem, uint64_t off, uint64_t size, uint64_t fixed, uint64_t orig)
-{
-	uint64_t caller = (uint64_t)(uintptr_t)__builtin_return_address(0);
-	uint64_t r = rce49RsvOrig(self, elem, off, size, fixed, orig);
-	P49INC(P49C_RS_CALL);
-	if ((uint8_t)fixed) { P49INC(P49C_RS_FIXED_N); __atomic_fetch_add(&gP49c[P49C_RS_FIXED_SUM], size, __ATOMIC_RELAXED); }
-	uint32_t idx = __atomic_fetch_add(&gP49RsN, 1, __ATOMIC_RELAXED);
-	if (idx >= 32) { P49INC(P49C_RS_DROP); return r; }
-	P49Rs *g = &gP49Rs[idx];
-	g->self = (uint64_t)(uintptr_t)self; g->off = off; g->size = size;
-	g->fixed = (uint8_t)fixed; g->orig = (uint32_t)orig; g->caller = caller; g->res = r;
-	__atomic_store_n(&gP49RsRdy[idx], 1, __ATOMIC_RELEASE);
-	return r;
-}
-
-// E5: IOAccelResource2::fallback() -> bool
-extern "C" __attribute__((noinline)) uint64_t rce49Fb(void *self)
-{
-	P49INC(P49C_FB_ENTER);
-	uint64_t r = rce49FbOrig(self);
-	if ((uint8_t)r) P49INC(P49C_FB_TRUE);
-	return r;
-}
-
-// E6: IOAccelResource2::prepareInTaskWithOption(task, opt) -> puntero
-extern "C" __attribute__((noinline)) uint64_t rce49Pn(void *self, void *task, uint64_t opt)
-{
-	uint64_t r = rce49PnOrig(self, task, opt);
-	P49INC(P49C_PN_CALL);
-	if (r == 0) P49INC(P49C_PN_NULL);
-	return r;
-}
-
-// E7: IOAccelMemoryMap::prepare(this) -> bool en al (ficha 0050)
-extern "C" __attribute__((noinline)) uint64_t rce49Mp(void *self)
-{
-	uint64_t caller = (uint64_t)(uintptr_t)__builtin_return_address(0);
-	uint64_t r = rce49MpOrig(self);
-	P49INC(P49C_MP_CALL);
-	if ((uint8_t)r) return r;
-	P49INC(P49C_MP_FAIL);
-	uint64_t mem = *(volatile const uint64_t *)((const uint8_t *)self + 0x18);
-	if (mem < 0xFFFFFF8000000000ULL) return r;
-	if (*(volatile const uint64_t *)(uintptr_t)(mem + 0x40) != P49_BIG) return r;
-	P49INC(P49C_MP_FAIL27);
-	bool seen = false;
-	for (unsigned i = 0; i < 8; i++) {
-		uint64_t c = __atomic_load_n(&gP49MpCaller[i], __ATOMIC_RELAXED);
-		if (c == 0) {
-			uint64_t z = 0;
-			__atomic_compare_exchange_n(&gP49MpCaller[i], &z, caller, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-			c = __atomic_load_n(&gP49MpCaller[i], __ATOMIC_RELAXED);
-		}
-		if (c == caller) { __atomic_fetch_add(&gP49MpCallerN[i], 1, __ATOMIC_RELAXED); seen = true; break; }
-	}
-	if (!seen) P49INC(P49C_MP_CALLER_OVF);
-	uint32_t idx = __atomic_fetch_add(&gP49MpN, 1, __ATOMIC_RELAXED);
-	if (idx >= 16) { P49INC(P49C_MP_DROP); return r; }
-	P49Mp *g = &gP49Mp[idx];
-	g->t = mach_absolute_time();
-	g->seq = idx + 1;
-	g->pid = (uint32_t)proc_selfpid();
-	proc_selfname(g->name, 16);
-	g->self = (uint64_t)(uintptr_t)self; g->mem = mem; g->caller = caller;
-	p49Chain(g->chain, 12);
-	__atomic_store_n(&gP49MpRdy[idx], 1, __ATOMIC_RELEASE);
-	return r;
-}
-
-static bool p49Match(uint64_t a, const uint8_t *e)
-{
-	const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)a;
-	for (unsigned i = 0; i < 20; i++) if (t[i] != e[i]) return false;
-	return true;
-}
-static void p49Hook(unsigned idx, uint64_t addr, const uint8_t *stock, unsigned len, uint64_t *cont, void *wrapper, const char *nm, const uint8_t *id20)
-{
-	char d[64], m[120];
-	if (!addr) { gP49St[idx] = 2; snprintf(m, sizeof(m), "p49:%s:sin-base", nm); accMark(m); return; }
-	if (!p49Match(addr, id20)) { gP49St[idx] = 2; snprintf(m, sizeof(m), "p49:%s:id20-distinto", nm); accMark(m); return; }
-	*cont = addr + len;
-	bool ok = rcePatchJump(addr, stock, len, wrapper, d, sizeof(d));
-	gP49St[idx] = ok ? 1 : 2;
-	snprintf(m, sizeof(m), "p49:%s:%s %s", nm, ok ? "ok" : "FAIL", d);
-	accMark(m);
-}
-static void patch49Install(uint64_t collectionBase)
-{
-	static const uint8_t p12[12] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54 };
-	static const uint8_t i1[20] = { 0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,0x45,0x89,0xce,0x4c,0x89,0x45 };
-	static const uint8_t i2x[20] = { 0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x18,0x48,0x83,0xbf };
-	static const uint8_t i3[20] = { 0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x28,0x83,0xf9,0x01 };
-	static const uint8_t i4[20] = { 0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x18,0x48,0x89,0x4d };
-	const uint64_t x = collectionBase + kX5000Vmaddr;
-	gP49St[6] = x;
-	p49Hook(0, x + 0x53d94ULL, p12, 12, &gP49C1, (void *)(uintptr_t)&rce49Lb, "E1", i1);
-	p49Hook(1, x + 0x39cc6ULL, p12, 12, &gP49C2, (void *)(uintptr_t)&rce49Ap, "E2", i2x);
-	p49Hook(2, x + 0x5750ULL, p12, 12, &gP49C3, (void *)(uintptr_t)&rce49Gtb, "E3", i3);
-	p49Hook(3, x + 0x5401aULL, p12, 12, &gP49C4, (void *)(uintptr_t)&rce49Rsv, "E4", i4);
-}
-// E5-E7 (IOAcceleratorFamily2). Causa del 0 medido: patch49Install corre al aparecer la coleccion (HWServices), cuando el resumen
-// de kexts aun no tiene IOAcceleratorFamily2 (glInitSearchFix lo encuentra mas tarde con la misma funcion). Se llama justo antes de
-// gAccPatchesDone: rceAcStart espera ese flag, asi que nadie ejecuta estas funciones mientras se escriben los bytes.
-static void patch49InstallAcc(void)
-{
-	static const uint8_t p12[12] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54 };
-	static const uint8_t p14[14] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x56, 0x53, 0x48, 0x83, 0xEC, 0x10, 0x48, 0x89, 0xFB };
-	static const uint8_t p13[13] = { 0x55, 0x48, 0x89, 0xE5, 0x53, 0x50, 0x48, 0x89, 0xFB, 0x48, 0x8D, 0x77, 0x0C };
-	static const uint8_t i5[20] = { 0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x48,0x83,0xec,0x10,0x48,0x89,0xfb,0x48,0x8b,0x07,0xff,0x90,0x30 };
-	static const uint8_t i6[20] = { 0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,0x41,0x89,0xd6,0x49,0x89,0xf7 };
-	static const uint8_t i7[20] = { 0x55,0x48,0x89,0xe5,0x53,0x50,0x48,0x89,0xfb,0x48,0x8d,0x77,0x0c,0x8b,0x47,0x0c,0x85,0xc0,0x75,0x06 };
-	char d[96], m[64];
-	uint64_t i2 = 0;
-	unsigned waited = 0;
-	for (;;) {
-		i2 = findKextBaseAny("IOAcceleratorFamily2", d, sizeof(d), nullptr);
-		if (i2 || waited >= 8000 || gAcStartGo) break;
-		IOSleep(20); waited += 20;
-	}
-	snprintf(m, sizeof(m), "p49:i2base:%s wait=%u", i2 ? "ok" : "none", waited);
-	accMark(m);
-	gP49St[7] = i2;
-	if (i2 && gAcStartGo) { accMark("p49:acc-ya-arranco"); i2 = 0; }   // A1: no escribir en caliente
-	p49Hook(4, i2 ? i2 + 0x277baULL : 0, p14, 14, &gP49C5, (void *)(uintptr_t)&rce49Fb, "E5", i5);
-	if (i2 && gAcStartGo) { accMark("p49:acc-ya-arranco"); i2 = 0; }
-	p49Hook(5, i2 ? i2 + 0x27486ULL : 0, p12, 12, &gP49C6, (void *)(uintptr_t)&rce49Pn, "E6", i6);
-	if (i2 && gAcStartGo) { accMark("p49:acc-ya-arranco"); i2 = 0; }
-	p49Hook(8, i2 ? i2 + 0x52754ULL : 0, p13, 13, &gP49C7, (void *)(uintptr_t)&rce49Mp, "E7", i7);
-}
-
-static void p49Set(const char *k, const void *p, size_t n)
-{
-	OSData *d = OSData::withBytes(p, (unsigned)n);
-	if (d) { gIgpuNode->setProperty(k, d); d->release(); }
-}
-static void p49Thread(void *, wait_result_t)
-{
-	uint64_t prev[P49_N + 24];
-	bool first = true;
-	for (;;) {
-		IOSleep(2000);
-		if (!gIgpuNode) continue;
-		uint64_t cur[P49_N + 24] = {};
-		for (unsigned i = 0; i < P49_N; i++) cur[i] = __atomic_load_n(&gP49c[i], __ATOMIC_RELAXED);
-		unsigned nLb = 0, nAp = 0, nGt = 0, nRs = 0, nMp = 0;
-		while (nLb < 64 && __atomic_load_n(&gP49LbRdy[nLb], __ATOMIC_ACQUIRE)) nLb++;
-		while (nAp < 8 && __atomic_load_n(&gP49ApRdy[nAp], __ATOMIC_ACQUIRE)) nAp++;
-		while (nGt < 16 && __atomic_load_n(&gP49GtRdy[nGt], __ATOMIC_ACQUIRE)) nGt++;
-		while (nRs < 32 && __atomic_load_n(&gP49RsRdy[nRs], __ATOMIC_ACQUIRE)) nRs++;
-		while (nMp < 16 && __atomic_load_n(&gP49MpRdy[nMp], __ATOMIC_ACQUIRE)) nMp++;
-		const uint8_t *hm = (const uint8_t *)gHwMem;
-		cur[P49_N + 0] = nLb; cur[P49_N + 1] = nAp; cur[P49_N + 2] = nGt; cur[P49_N + 3] = nRs;
-		cur[P49_N + 4] = hm ? *(volatile const uint64_t *)(hm + 0x40) : 0;
-		cur[P49_N + 5] = hm ? *(volatile const uint64_t *)(hm + 0x48) : 0;
-		cur[P49_N + 6] = hm ? *(volatile const uint64_t *)(hm + 0x50) : 0;
-		uint64_t cs = 0;
-		for (unsigned i = 0; i < 4; i++) cs += __atomic_load_n(&gP49CallerN[i], __ATOMIC_RELAXED);
-		cur[P49_N + 7] = cs;
-		for (unsigned i = 0; i < 9; i++) cur[P49_N + 8 + i] = __atomic_load_n(&gP49St[i], __ATOMIC_RELAXED);
-		cur[P49_N + 17] = nMp;
-		uint64_t cm = 0;
-		for (unsigned i = 0; i < 8; i++) cm += __atomic_load_n(&gP49MpCallerN[i], __ATOMIC_RELAXED);
-		cur[P49_N + 18] = cm;
-		if (!first && memcmp(cur, prev, sizeof(cur)) == 0) continue;
-		first = false;
-		memcpy(prev, cur, sizeof(cur));
-		p49Set("renoirlab-0049-state", gP49St, sizeof(gP49St));
-		p49Set("renoirlab-0049-cnt", cur, P49_N * sizeof(uint64_t));
-		if (nLb) p49Set("renoirlab-0049-lb", gP49Lb, nLb * sizeof(P49Lb));
-		if (nAp) {
-			static P49Ap ap[8];
-			for (unsigned i = 0; i < nAp; i++) {
-				ap[i] = gP49Ap[i];
-				ap[i].calls = __atomic_load_n(&gP49Ap[i].calls, __ATOMIC_RELAXED);
-				ap[i].fails = __atomic_load_n(&gP49Ap[i].fails, __ATOMIC_RELAXED);
-			}
-			p49Set("renoirlab-0049-ap", ap, nAp * sizeof(P49Ap));
-		}
-		{
-			static uint8_t gb[4 * 8 + 4 * 16 + 16 * sizeof(P49Gt)];
-			uint64_t *h = (uint64_t *)gb;
-			h[0] = cur[P49C_GT_CALL]; h[1] = cur[P49C_GT_27]; h[2] = cur[P49C_GT_NULL27]; h[3] = nGt;
-			for (unsigned i = 0; i < 4; i++) {
-				h[4 + 2 * i] = __atomic_load_n(&gP49Caller[i], __ATOMIC_RELAXED);
-				h[5 + 2 * i] = __atomic_load_n(&gP49CallerN[i], __ATOMIC_RELAXED);
-			}
-			memcpy(gb + 96, gP49Gt, nGt * sizeof(P49Gt));
-			p49Set("renoirlab-0049-gtb", gb, 96 + nGt * sizeof(P49Gt));
-		}
-		{
-			static uint8_t mb[32 + 8 * 16 + 16 * sizeof(P49Mp)];
-			uint64_t *h = (uint64_t *)mb;
-			h[0] = cur[P49C_MP_CALL]; h[1] = cur[P49C_MP_FAIL]; h[2] = cur[P49C_MP_FAIL27]; h[3] = nMp;
-			for (unsigned i = 0; i < 8; i++) {
-				h[4 + 2 * i] = __atomic_load_n(&gP49MpCaller[i], __ATOMIC_RELAXED);
-				h[5 + 2 * i] = __atomic_load_n(&gP49MpCallerN[i], __ATOMIC_RELAXED);
-			}
-			memcpy(mb + 160, gP49Mp, nMp * sizeof(P49Mp));
-			p49Set("renoirlab-0049-mp", mb, 160 + nMp * sizeof(P49Mp));
-		}
-		if (nRs) p49Set("renoirlab-0049-rsv", gP49Rs, nRs * sizeof(P49Rs));
-		if (hm) p49Set("renoirlab-0049-hm", &cur[P49_N + 4], 3 * sizeof(uint64_t));
-	}
-}
-static void startProbe49(void)
-{
-	thread_t th = nullptr;
-	if (kernel_thread_start(&p49Thread, nullptr, &th) == KERN_SUCCESS)
-		thread_deallocate(th);
 }
 
 // ---------------------------------------------------------------------------
@@ -2783,13 +2224,13 @@ extern "C" uint64_t rceGlPte(void *self, uint32_t level, uint64_t addr, uint32_t
 static bool patchVramFix(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (gNoVramFix) { snprintf(dbg, dbgLen, "off"); return true; }
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	static const uint8_t s12[12] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54 };
 	static const uint8_t pde[12] = { 0x55, 0x48, 0x89, 0xE5, 0xFF, 0xC6, 0x8B, 0x87, 0x34, 0x0B, 0x00, 0x00 };
 	static const uint8_t pte[12] = { 0x55, 0x48, 0x89, 0xE5, 0x89, 0xC8, 0xC1, 0xE8, 0x02, 0x83, 0xE0, 0x02 };
 	static const uint8_t dec[12] = { 0x55, 0x48, 0x89, 0xE5, 0x48, 0x89, 0xF0, 0xA8, 0x01, 0x74, 0x1C, 0x89 };
-	const volatile uint8_t *td = (const volatile uint8_t *)(uintptr_t)(x + 0x56868ULL);
-	const volatile uint8_t *tp = (const volatile uint8_t *)(uintptr_t)(x + 0x6EF30ULL);
+	const volatile uint8_t *td = (const volatile uint8_t *)(uintptr_t)(x + x5(0x56868));
+	const volatile uint8_t *tp = (const volatile uint8_t *)(uintptr_t)(x + x5(0x6EF30));
 	const bool jmpDma = td[0] == 0x48 && td[1] == 0xB8 && td[10] == 0xFF && td[11] == 0xE0;
 	const bool jmpPte = tp[0] == 0x48 && tp[1] == 0xB8 && tp[10] == 0xFF && tp[11] == 0xE0;
 	// v68 (ficha 0002): patchGlProbe corre antes y engancha 0x56868 y/o 0x6EF30 con su salto absoluto de
@@ -2804,7 +2245,7 @@ static bool patchVramFix(uint64_t collectionBase, char *dbg, size_t dbgLen)
 			{ 0x6efa8, dec, (void *)(uintptr_t)&rceVfDec },
 		};
 		for (unsigned i = 0; i < 3; i++) {
-			const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)(x + v[i].off);
+			const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)(x + x5(v[i].off));
 			for (unsigned k = 0; k < 12; k++)
 				if (t[k] != v[i].st[k]) { snprintf(dbg, dbgLen, "stock %llx", (unsigned long long)v[i].off); return false; }
 		}
@@ -2818,17 +2259,17 @@ static bool patchVramFix(uint64_t collectionBase, char *dbg, size_t dbgLen)
 			for (unsigned k = 0; k < 12; k++)
 				if (tp[k] != pte[k]) { snprintf(dbg, dbgLen, "stock 6ef30"); return false; }
 		}
-		gVfInvCont = x + 0x6eaaeULL + 12;   // antes de instalar rceVfInv: sin esto el primer request salta a 0
+		gVfInvCont = x5at(x, 0x6eabaULL);   // antes de instalar rceVfInv: sin esto el primer request salta a 0
 		char d[64];
 		for (unsigned i = 0; i < 3; i++)
-			if (!rcePatchJump(x + v[i].off, v[i].st, 12, v[i].fn, d, sizeof(d))) {
+			if (!rcePatchJump(x5at(x, v[i].off), v[i].st, 12, v[i].fn, d, sizeof(d))) {
 				snprintf(dbg, dbgLen, "jmp %llx %s", (unsigned long long)v[i].off, d);
 				return false;
 			}
 		if (fold) {
 			gVfFold = 1;
 		} else {
-			if (!rcePatchJump(x + 0x6EF30ULL, pte, 12, (void *)(uintptr_t)&rceVfPte, d, sizeof(d))) {
+			if (!rcePatchJump(x5at(x, 0x6EF30), pte, 12, (void *)(uintptr_t)&rceVfPte, d, sizeof(d))) {
 				snprintf(dbg, dbgLen, "jmp 6ef30 %s", d);
 				return false;
 			}
@@ -2850,15 +2291,15 @@ static bool patchVramFix(uint64_t collectionBase, char *dbg, size_t dbgLen)
 		{ 0x6efa8, dec, (void *)(uintptr_t)&rceVfDec },
 	};
 	for (unsigned i = 0; i < 5; i++) {
-		const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)(x + h[i].off);
+		const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)(x + x5(h[i].off));
 		for (unsigned k = 0; k < 12; k++)
 			if (t[k] != h[i].st[k]) { snprintf(dbg, dbgLen, "stock %llx", (unsigned long long)h[i].off); return false; }
 	}
-	gVfUpdCont = x + 0x56868ULL + 12;
-	gVfInvCont = x + 0x6eaaeULL + 12;
+	gVfUpdCont = x5at(x, 0x56874ULL);
+	gVfInvCont = x5at(x, 0x6eabaULL);
 	char d[64];
 	for (unsigned i = 0; i < 5; i++)
-		if (!rcePatchJump(x + h[i].off, h[i].st, 12, h[i].fn, d, sizeof(d))) { snprintf(dbg, dbgLen, "jmp%u %s", i, d); return false; }
+		if (!rcePatchJump(x5at(x, h[i].off), h[i].st, 12, h[i].fn, d, sizeof(d))) { snprintf(dbg, dbgLen, "jmp%u %s", i, d); return false; }
 	snprintf(dbg, dbgLen, "5/5");
 	return true;
 }
@@ -2925,41 +2366,33 @@ extern "C" uint64_t rceMapProc(void *hwch, void *packet, void *vmpd, uint64_t ct
 static bool patchMapProcFix(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (gNoVramFix || gNoMapProcFix) { snprintf(dbg, dbgLen, "off"); return true; }
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	static const uint8_t stock14[14] = {
 		0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56,
 		0x41, 0x54, 0x53, 0x49, 0x89, 0xCF
 	};
 	static const uint8_t cont3[3] = { 0x49, 0x89, 0xD4 };
-	const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)(x + 0x82aeeULL);
+	const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)(x + x5(0x82aee));
 	for (unsigned i = 0; i < sizeof(stock14); i++)
 		if (t[i] != stock14[i]) {
 			snprintf(dbg, dbgLen, "stock 82aee+%u=0x%02x", i, (unsigned)t[i]);
 			return false;
 		}
-	const volatile uint8_t *c = (const volatile uint8_t *)(uintptr_t)(x + 0x82afcULL);
+	const volatile uint8_t *c = (const volatile uint8_t *)(uintptr_t)(x + x5(0x82afc));
 	for (unsigned i = 0; i < sizeof(cont3); i++)
 		if (c[i] != cont3[i]) {
 			snprintf(dbg, dbgLen, "cont 82afc+%u=0x%02x", i, (unsigned)c[i]);
 			return false;
 		}
-	gMapProcCont = x + 0x82afcULL;   // antes de instalar el salto; continuacion real de 0x82aee
-	if (!rcePatchJump(x + 0x82aeeULL, stock14, sizeof(stock14),
+	gMapProcCont = x5at(x, 0x82afc);   // antes de instalar el salto; continuacion real de 0x82aee
+	if (!rcePatchJump(x5at(x, 0x82aee), stock14, sizeof(stock14),
 	                  (void *)(uintptr_t)&rceMapProc, dbg, dbgLen))
 		return false;
 	return true;
 }
 
-// ---------------------------------------------------------------------------
-// HUECOS POR IMPLEMENTAR (ver TAREAS.md). Cada funcion se llama desde el hilo de parches
-// en el mismo orden en que aparece aqui. Hoy no hacen nada y devuelven true.
-// ---------------------------------------------------------------------------
 static void    *gX5kImg;     // imagen de AMDRadeonX5000 en memoria (la fija el hilo de parches)
 static uint64_t gX5Base;     // la misma direccion como entero
-static bool tareaSalidas(uint64_t, char *dbg, size_t n)        { snprintf(dbg, n, "pendiente"); return true; }   // TAREA 1
-static bool tareaMotorPantalla(uint64_t, char *dbg, size_t n)  { snprintf(dbg, n, "pendiente"); return true; }   // TAREA 2
-static bool tareaAcelerador(uint64_t, char *dbg, size_t n)     { snprintf(dbg, n, "pendiente"); return true; }   // TAREA 3
-static bool tareaFramebuffer(uint64_t, char *dbg, size_t n)    { snprintf(dbg, n, "pendiente"); return true; }   // TAREA 4
 // Ficha 0017 (1B, Tarea 5): reconciliacion idempotente del IH de Renoir.
 // Toma los registros de la ruta activa (OSSSYS 0x10A0, NBIO seg2 0xD20) y aplica
 // solo las diferencias que importan: IH_CHICKEN bit4 MC_SPACE_GPA_ENABLE (D1),
@@ -2972,10 +2405,10 @@ static bool gNoIhFix;
 static volatile uint32_t gIhFixRun, gIhFixRep, gIhFixBad;
 static void tareaInterrupciones(volatile uint32_t *r)
 {
-	if (gSleeping && !gNoIhFix && r) repSite(RP_S_IH);
 	if (gNoIhFix || gSleeping || !r) return;
 	if (gBar5Len <= 0x122cULL) return;
 	__atomic_fetch_add(&gIhFixRun, 1u, __ATOMIC_RELAXED);
+	bool escribio = false;
 	uint32_t cntl = r[0x1120], chk = r[0x122c], fl = r[0x1175], clk = r[0x117b], nc = r[0xE11];
 	if (cntl == 0xffffffffu || chk == 0xffffffffu || fl == 0xffffffffu || clk == 0xffffffffu) {
 		__atomic_fetch_add(&gIhFixBad, 1u, __ATOMIC_RELAXED);
@@ -2984,26 +2417,32 @@ static void tareaInterrupciones(volatile uint32_t *r)
 	if (!(chk & 0x10u)) {
 		r[0x122c] = chk | 0x10u;
 		__atomic_fetch_add(&gIhFixRep, 1u, __ATOMIC_RELAXED);
+		escribio = true;
 	}
 	uint32_t want = cntl & ~(0x70000000u | 0x0F400000u);
 	want |= (1u << 28) | (1u << 20) | (1u << 21) | (1u << 8) | (1u << 16) | (1u << 7);
 	if (want != cntl) {
 		r[0x1120] = want;
 		__atomic_fetch_add(&gIhFixRep, 1u, __ATOMIC_RELAXED);
+		escribio = true;
 	}
 	if (fl & 0x0fu) {
 		r[0x1175] = fl & ~0x0fu;
 		__atomic_fetch_add(&gIhFixRep, 1u, __ATOMIC_RELAXED);
+		escribio = true;
 	}
 	uint32_t wc = (clk & ~0x04000000u) | (((clk >> 27) & 1u) << 26);
 	if (wc != clk) {
 		r[0x117b] = wc;
 		__atomic_fetch_add(&gIhFixRep, 1u, __ATOMIC_RELAXED);
+		escribio = true;
 	}
 	if (nc != 0xffffffffu && (nc & 0x9u)) {
 		r[0xE11] = nc & ~0x9u;
 		__atomic_fetch_add(&gIhFixRep, 1u, __ATOMIC_RELAXED);
+		escribio = true;
 	}
+	if (escribio) __atomic_fetch_add(&gP70Esc, 1u, __ATOMIC_RELAXED);
 }
 
 // Ficha 0017 §5: registro minimo de latencia de AMDAccelChannel::waitForTimestamp
@@ -3086,17 +2525,17 @@ static void t5Format(char *out, size_t cap)
 }
 static bool patchT5Hook(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	static const uint8_t s12[12] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54 };
 	static const uint8_t cont5[5] = { 0x53, 0x48, 0x83, 0xEC, 0x38 };
-	const volatile uint8_t *c = (const volatile uint8_t *)(uintptr_t)(x + 0xd402ULL);
+	const volatile uint8_t *c = (const volatile uint8_t *)(uintptr_t)(x + x5(0xd402));
 	for (unsigned i = 0; i < sizeof(cont5); i++)
 		if (c[i] != cont5[i]) {
 			snprintf(dbg, dbgLen, "cont d402+%u=0x%02x", i, (unsigned)c[i]);
 			return false;
 		}
-	gT5WaitCont = x + 0xd402ULL;
-	return rcePatchJump(x + 0xd3f6ULL, s12, sizeof(s12), (void *)(uintptr_t)&rceT5Wait, dbg, dbgLen);
+	gT5WaitCont = x5at(x, 0xd402);
+	return rcePatchJump(x5at(x, 0xd3f6), s12, sizeof(s12), (void *)(uintptr_t)&rceT5Wait, dbg, dbgLen);
 }
 
 // ---------------------------------------------------------------------------
@@ -3110,7 +2549,6 @@ static bool patchT5Hook(uint64_t collectionBase, char *dbg, size_t dbgLen)
 // Ficha 0022 (p2): tras rceP2Orig con ret!=0 copia de solo lectura la lista
 // _AMD_SET_REG_ del flip Legacy (flip+0x5==0) a estaticos; publica renoirlab-p2list.
 // ---------------------------------------------------------------------------
-static bool gPantOn;                    // -rcePantalla (ficha 0020 (b)/(c))
 // Ficha 0026: Flip Option 1 (ON por defecto desde la 0038 A; -rceNoFlipOpt1 lo apaga) y estado del cambio fail-closed
 // Flip Option 1 X5000->X6000FB (ver bloque de funciones tras patchP2Hook).
 static bool gFlipOpt1;                  // -rceNoFlipOpt1 lo apaga (ficha 0026; ON por defecto)
@@ -3130,100 +2568,7 @@ static volatile uint32_t gFlipOpt1Skip;
 static char gFlipOpt1Why[96];
 static void flipOpt1Chain(void *self, uint64_t fbObj);
 static uint64_t flipOpt1FbObj(void);   // gFbObjV (definido mas abajo)
-#define P2_FIRST 8u
-#define P2_FMAX  64u
-typedef struct P2Rec {
-	uint32_t fb;
-	uint8_t fmt;
-	uint64_t res1;
-	uint8_t hasRes;
-	uint8_t fl8;
-	uint8_t d8;
-	uint8_t dispA;
-	uint8_t b518;
-	uint8_t ret;
-} P2Rec;
 static volatile int gP2On;
-static char gP2FailMsg[128];
-static volatile uint32_t gP2Calls, gP2Ret0, gP2Ret1;
-static P2Rec gP2First[P2_FIRST];
-static P2Rec gP2Fail[P2_FMAX];
-// Ficha 0022 (p2): captura estatica de la lista Legacy por fbIndex (0..3), N<=16.
-// Solo se leen bytes de flip con lecturas volatiles acotadas (flip+0x5, +0x8,
-// +0x10+i*8 y +0x14+i*8, i<n<=count<=66); no se escribe memoria de Apple, no se
-// toca MMIO ni se usan locks/allocs/NVRAM en el hook (solo atomicos).
-#define P2_LIST_FB 4u
-#define P2_LIST_N 16u
-#define P2_LIST_MAX 66u
-typedef struct P2ListEntry {
-	uint32_t reg;
-	uint32_t val;
-} P2ListEntry;
-typedef struct P2ListCap {
-	uint32_t fb;
-	uint32_t count;
-	uint32_t n;
-	uint8_t ok;        // 1 = captura hecha
-	uint8_t why;       // 1=ok, 2=no-Legacy, 3=count fuera de 1..66, 4=puntero nulo/no canonico, 5=ya capturado
-	P2ListEntry e[P2_LIST_N];
-} P2ListCap;
-static P2ListCap gP2List[P2_LIST_FB];
-static volatile int gP2ListTaken[P2_LIST_FB];
-static volatile uint32_t gP2ListLegacy, gP2ListCaps, gP2ListSkips, gP2ListNonLegacy;
-static void p2ListWhy(uint32_t fbIndex, uint32_t count, uint8_t why)
-{
-	if (gP2ListTaken[fbIndex] || gP2List[fbIndex].ok) return;
-	gP2List[fbIndex].fb = fbIndex;
-	gP2List[fbIndex].count = count;
-	gP2List[fbIndex].n = 0;
-	gP2List[fbIndex].why = why;
-}
-static void p2ListCapture(uint32_t fbIndex, void *flip)
-{
-	if (!gPantOn || !gP2On) return;
-	if (fbIndex >= P2_LIST_FB) { __sync_fetch_and_add(&gP2ListSkips, 1u); return; }
-	if (!flip || (uintptr_t)flip < 0xFFFF000000000000ULL) {
-		p2ListWhy(fbIndex, 0, 4);
-		__sync_fetch_and_add(&gP2ListSkips, 1u);
-		return;
-	}
-	const uint8_t fopt = *(const volatile uint8_t *)((const uint8_t *)flip + 0x5);
-	if (fopt != 0) {
-		__sync_fetch_and_add(&gP2ListNonLegacy, 1u);
-		p2ListWhy(fbIndex, 0, 2);
-		__sync_fetch_and_add(&gP2ListSkips, 1u);
-		return;
-	}
-	__sync_fetch_and_add(&gP2ListLegacy, 1u);
-	if (gP2ListTaken[fbIndex]) {
-		__sync_fetch_and_add(&gP2ListSkips, 1u);   // why=5: ya capturado o en curso
-		return;
-	}
-	const uint32_t count = *(const volatile uint32_t *)((const uint8_t *)flip + 0x8);
-	if (count < 1u || count > P2_LIST_MAX) {
-		p2ListWhy(fbIndex, count, 3);
-		__sync_fetch_and_add(&gP2ListSkips, 1u);
-		return;
-	}
-	if (!__sync_bool_compare_and_swap(&gP2ListTaken[fbIndex], 0, 1)) {
-		__sync_fetch_and_add(&gP2ListSkips, 1u);
-		return;
-	}
-	uint32_t n = count < P2_LIST_N ? count : P2_LIST_N;
-	P2ListCap *c = &gP2List[fbIndex];
-	c->fb = fbIndex;
-	c->count = count;
-	c->n = n;
-	c->why = 1;
-	for (uint32_t i = 0; i < n; i++) {
-		const volatile uint8_t *p = (const volatile uint8_t *)flip + 0x10u + (size_t)i * 8u;
-		c->e[i].reg = *(const volatile uint32_t *)(p);
-		c->e[i].val = *(const volatile uint32_t *)(p + 4u);
-	}
-	__sync_synchronize();
-	c->ok = 1;
-	__sync_fetch_and_add(&gP2ListCaps, 1u);
-}
 extern "C" uint64_t gP2Cont;
 uint64_t gP2Cont;
 extern "C" uint8_t rceP2Orig(void *self, uint32_t fbIndex, void *res1, void *res2,
@@ -3235,10 +2580,6 @@ __asm__(
 	".globl _rceP2Orig\n_rceP2Orig:\n"
 	"	pushq %rbp\n movq %rsp, %rbp\n pushq %r15\n pushq %r14\n pushq %r13\n pushq %r12\n"
 	"	jmpq *_gP2Cont(%rip)\n");
-static inline uint8_t p2B(const void *base, size_t off)
-{
-	return *(const volatile uint8_t *)((const uint8_t *)base + off);
-}
 extern "C" uint8_t rceP2(void *self, uint32_t fbIndex, void *res1, void *res2,
                          uint32_t swapIv, void *flip, bool flag7, uint32_t rotation, void *flip9)
 {
@@ -3254,49 +2595,22 @@ extern "C" uint8_t rceP2(void *self, uint32_t fbIndex, void *res1, void *res2,
 		}
 	}
 	// Ficha 0026 (iii): con el cambio verificado y gFlipOpt1Ready=1, encender
-	// display+0x518 bit0 al inicio de rceP2 (antes de leer b518) solo si DAL esta
-	// vivo; si no, no se enciende y se cuenta el rechazo. Con -rceNoFlipOpt1 o con
-	// cualquier fallo previo gFlipOpt1Ready=0 y no se toca nada.
+	// display+0x518 bit0 al inicio de rceP2 solo si DAL esta vivo; si no, no se
+	// enciende y se cuenta el rechazo. Con -rceNoFlipOpt1 o con cualquier fallo
+	// previo gFlipOpt1Ready=0 y no se toca nada.
 	if (self && __atomic_load_n(&gFlipOpt1Ready, __ATOMIC_ACQUIRE)) {
 		if (flipOpt1DalGuard(fbIndex))
 			*(volatile uint8_t *)((uint8_t *)self + 0x518) |= 1;
 		else
 			__atomic_fetch_add(&gFlipOpt1DalReject, 1u, __ATOMIC_RELAXED);
 	}
-	P2Rec r;
-	memset(&r, 0, sizeof(r));
-	r.fb = fbIndex;
-	r.res1 = (uint64_t)(uintptr_t)res1;
-	r.hasRes = res1 != nullptr ? 1 : 0;
-	if (res1) {   // solo desreferenciar si res1 != NULL (apple/x5k.s:88680-88681)
-		r.fmt = p2B(res1, 0x1b4);   // byte: movzbl 0x1b4(%rax),%ecx (apple/x5k.s:88910)
-		r.fl8 = p2B(res1, 0x1b8);
-		r.d8 = p2B(res1, 0xd8);
-	}
-	if (self) {
-		// Getter del slot 0x190 (0x60fa8, x5k.s:110980-110988): display+0x40 es un puntero
-		// a la tabla de stride 0xd0; el byte activo es *(u8*)(tabla + fbIndex*0xd0 + 1) & 1.
-		const uint8_t *tbl = (const uint8_t *)(uintptr_t)*(const volatile uint64_t *)((const uint8_t *)self + 0x40);
-		if (tbl) r.dispA = (uint8_t)(p2B(tbl, (size_t)fbIndex * 0xd0 + 1) & 1u);
-		r.b518 = (uint8_t)(p2B(self, 0x518) & 1u);
-	}
-	uint8_t ret = rceP2Orig(self, fbIndex, res1, res2, swapIv, flip, flag7, rotation, flip9);
-	r.ret = ret ? 1 : 0;
-	uint32_t ci = __sync_fetch_and_add(&gP2Calls, 1u);
-	if (ci < P2_FIRST) gP2First[ci] = r;
-	if (!r.ret) {
-		uint32_t fi = __sync_fetch_and_add(&gP2Ret0, 1u);
-		if (fi < P2_FMAX) gP2Fail[fi] = r;
-	} else {
-		__sync_fetch_and_add(&gP2Ret1, 1u);
-		p2ListCapture(fbIndex, flip);   // ficha 0022 (p2): solo lectura tras el original
-	}
-	return ret;
+	return rceP2Orig(self, fbIndex, res1, res2, swapIv, flip, flag7, rotation, flip9);
 }
 static bool patchP2Hook(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
-	if (!gPantOn && !gFlipOpt1) { snprintf(dbg, dbgLen, "off"); return true; }
-	const uint64_t target = collectionBase + kX5000Vmaddr + 0x4fe82ULL;
+	if (!gFlipOpt1) { snprintf(dbg, dbgLen, "off"); return true; }
+	const uint64_t target = x5at(gX5000Base, 0x4fe82ULL);
+	if (!target) { snprintf(dbg, dbgLen, "x5-4fe82"); return false; }
 	static const uint8_t stock[12] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54 };
 	const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)target;
 	for (unsigned i = 0; i < sizeof(stock); i++)
@@ -3304,12 +2618,14 @@ static bool patchP2Hook(uint64_t collectionBase, char *dbg, size_t dbgLen)
 			snprintf(dbg, dbgLen, "p2stock+%u=0x%02x", i, (unsigned)t[i]);
 			return false;
 		}
-	const uint8_t cont = *(const volatile uint8_t *)(uintptr_t)(target + 12);
+	const uint64_t contAddr = x5at(gX5000Base, 0x4fe8eULL);
+	if (!contAddr) { snprintf(dbg, dbgLen, "x5-4fe8e"); return false; }
+	const uint8_t cont = *(const volatile uint8_t *)(uintptr_t)contAddr;
 	if (cont != 0x53) {
 		snprintf(dbg, dbgLen, "p2cont4fe8e=0x%02x", (unsigned)cont);
 		return false;
 	}
-	gP2Cont = target + 12;
+	gP2Cont = contAddr;
 	char d[64] = {0};
 	if (!rcePatchJump(target, stock, sizeof(stock), (void *)(uintptr_t)&rceP2, d, sizeof(d))) {
 		snprintf(dbg, dbgLen, "p2patch %s", d);
@@ -3317,207 +2633,6 @@ static bool patchP2Hook(uint64_t collectionBase, char *dbg, size_t dbgLen)
 	}
 	gP2On = 1;
 	return true;
-}
-
-// ---------------------------------------------------------------------------
-// Ficha 0031: sonda pasiva H6 del bloque rapido de dcn21_validate_bandwidth_fp (-rceH6, OFF por
-// defecto). Tres hooks de entrada (0x14e7cc dml_get_voltage_level, 0xae368 split_stream_for_odm,
-// 0xaf7d9 validate_dsc) que solo anotan cuando la direccion de retorno es la del bloque rapido, y
-// un stub de 16 B en 0x15e662 (bloque comun de fallo) con captura unica. Sin IOLog/NVRAM/locks/
-// allocs/float dentro de hooks y stub; se publica desde el hilo de dump (h6Publish).
-// Instalacion todo o nada: prevalidacion de los 4 puntos, 3 hooks, y al final el stub; si algo
-// falla se deshace todo en orden inverso con relectura. El parche de 16 B nunca queda a medias.
-static bool gH6On;
-extern "C" uint64_t gH6VlCont, gH6OdmCont, gH6DscCont, gH6StubCont;
-uint64_t gH6VlCont, gH6OdmCont, gH6DscCont, gH6StubCont;
-static uint64_t gH6Fb;
-static volatile uint32_t gH6Vl1, gH6Vl2, gH6Tag, gH6Pipe;     // anotaciones de los hooks
-static volatile int gH6Cap;                                    // 0 libre, 1 capturando, 2 completa
-static struct { uint32_t br, vl1, vl2, nst, p2, pipe, st, idx; uint64_t abs; } gH6C;
-static volatile uint32_t gH6Why;      // 0 = ok; N (1..4) = punto que fallo
-static volatile int gH6Tried, gH6RestoreFail;
-#define H6_SENT 0xFFFFFFFFu
-
-// Trampolines Orig: ejecutan el prologo de 12 B (push rbp; mov rbp,rsp; push r15; r14; r13; r12) y
-// saltan a target+12 (que es push rbx en los tres).
-extern "C" uint64_t rceH6VlOrig(void *a, void *b, void *c, void *d, void *e, void *f);
-extern "C" uint64_t rceH6OdmOrig(void *a, void *b, void *c, void *d, void *e, void *f);
-extern "C" uint64_t rceH6DscOrig(void *a, void *b, void *c, void *d, void *e, void *f);
-__asm__(
-	".text\n"
-	".globl _rceH6VlOrig\n_rceH6VlOrig:\n"
-	"	pushq %rbp\n movq %rsp, %rbp\n pushq %r15\n pushq %r14\n pushq %r13\n pushq %r12\n"
-	"	jmpq *_gH6VlCont(%rip)\n"
-	".globl _rceH6OdmOrig\n_rceH6OdmOrig:\n"
-	"	pushq %rbp\n movq %rsp, %rbp\n pushq %r15\n pushq %r14\n pushq %r13\n pushq %r12\n"
-	"	jmpq *_gH6OdmCont(%rip)\n"
-	".globl _rceH6DscOrig\n_rceH6DscOrig:\n"
-	"	pushq %rbp\n movq %rsp, %rbp\n pushq %r15\n pushq %r14\n pushq %r13\n pushq %r12\n"
-	"	jmpq *_gH6DscCont(%rip)\n");
-
-// dml_get_voltage_level(dml=ctx+0x2350, pipes, vlevel_in(edx)): retornos de 0x15e21a (vl1) y 0x15e242 (vl2).
-extern "C" uint64_t rceH6Vl(void *a, void *b, void *c, void *d, void *e, void *f)
-{
-	uint64_t ra = (uint64_t)(uintptr_t)__builtin_return_address(0);
-	uint64_t r = rceH6VlOrig(a, b, c, d, e, f);
-	if (ra == gH6Fb + 0x15e21aULL) {
-		gH6Tag = 0;
-		gH6Vl2 = H6_SENT;
-		gH6Pipe = (uint32_t)(uintptr_t)c;
-		gH6Vl1 = (uint32_t)r;
-	} else if (ra == gH6Fb + 0x15e242ULL) {
-		gH6Pipe = (uint32_t)(uintptr_t)c;
-		gH6Vl2 = (uint32_t)r;
-	}
-	return r;
-}
-// dcn20_split_stream_for_odm: false desde 0x15e41d (odm1) o 0x15e4fd (odm2).
-extern "C" uint64_t rceH6Odm(void *a, void *b, void *c, void *d, void *e, void *f)
-{
-	uint64_t ra = (uint64_t)(uintptr_t)__builtin_return_address(0);
-	uint64_t r = rceH6OdmOrig(a, b, c, d, e, f);
-	if ((uint8_t)r == 0) {
-		if (ra == gH6Fb + 0x15e41dULL) gH6Tag = 1;
-		else if (ra == gH6Fb + 0x15e4fdULL) gH6Tag = 2;
-	}
-	return r;
-}
-// 0xaf7d9 (dcn20_validate_dsc): false desde 0x15e61d.
-extern "C" uint64_t rceH6Dsc(void *a, void *b, void *c, void *d, void *e, void *f)
-{
-	uint64_t ra = (uint64_t)(uintptr_t)__builtin_return_address(0);
-	uint64_t r = rceH6DscOrig(a, b, c, d, e, f);
-	if ((uint8_t)r == 0 && ra == gH6Fb + 0x15e61dULL) gH6Tag = 3;
-	return r;
-}
-
-// Captura unica desde el stub de 0x15e662 (ctx = r12 de dcn21_validate_bandwidth_fp).
-// br: 0 vlevel, 1 mpo, 2 odm1, 3 odm2, 4 dsc, 5 other.
-extern "C" void rceH6Cap(void *ctx)
-{
-	if (gH6Cap) return;
-	if (__sync_val_compare_and_swap(&gH6Cap, 0, 1) != 0) return;
-	const volatile uint8_t *c = (const volatile uint8_t *)ctx;
-	uint32_t nst = *(const volatile uint32_t *)(c + 0x2820);
-	uint32_t p2  = *(const volatile uint32_t *)(c + 0x2974);
-	uint32_t idx = *(const volatile uint32_t *)(c + 0x2e50);
-	uint32_t st  = *(const volatile uint32_t *)(c + 0x54d8 + 4ULL * idx);
-	uint32_t v1 = gH6Vl1, v2 = gH6Vl2, tag = gH6Tag;
-	if (v2 == H6_SENT && p2 == 1) v2 = v1;     // el reintento no ocurrio: decide vl1
-	uint32_t br = 5;
-	if (nst != 0 && v1 != H6_SENT && v2 != H6_SENT) {
-		if (v2 > nst) br = (tag == 0) ? 0 : 5;
-		else if (tag == 0) br = 1;
-		else if (tag == 1) br = 2;
-		else if (tag == 2) br = 3;
-		else if (tag == 3) br = 4;
-	}
-	gH6C.br = br; gH6C.vl1 = v1; gH6C.vl2 = v2; gH6C.nst = nst; gH6C.p2 = p2;
-	gH6C.pipe = gH6Pipe; gH6C.st = st; gH6C.idx = idx; gH6C.abs = mach_absolute_time();
-	__sync_synchronize();
-	gH6Cap = 2;
-}
-// Stub de 0x15e662: llega por jmp (rsp alineado a 16 como en la funcion), rax/rdi muertos. Llama a la
-// captura (callee-saved intactos), ejecuta las dos instrucciones sustituidas y vuelve a 0x15e672.
-extern "C" void rceH6Stub(void);
-__asm__(
-	".text\n"
-	".globl _rceH6Stub\n_rceH6Stub:\n"
-	"	movq %r12, %rdi\n"
-	"	callq _rceH6Cap\n"
-	"	movl 0x2e50(%r12), %eax\n"
-	"	movl 0x54d8(%r12,%rax,4), %edi\n"
-	"	jmpq *_gH6StubCont(%rip)\n");
-
-// Escritura cruda por el mapa fisico (palabras de 8 B, lectura-modificacion-escritura) sin
-// verificar los bytes previos; sirve para parchear y para restaurar.
-static void h6Raw(uint64_t target, const uint8_t *repl, unsigned len)
-{
-	unsigned ppn = pmap_find_phys(kernel_pmap, target);
-	if (!ppn) return;
-	uint64_t paddr = ((uint64_t)ppn << 12) | (target & 0xFFFULL);
-	for (unsigned i = 0; i < len; ) {
-		uint64_t va = target + i;
-		uint64_t wordVa = va & ~7ULL;
-		unsigned off = (unsigned)(va - wordVa);
-		unsigned n = 8 - off;
-		if (n > len - i) n = len - i;
-		uint64_t word = ml_phys_read_double(paddr - (target - wordVa));
-		for (unsigned j = 0; j < n; j++) {
-			unsigned shift = 8 * (off + j);
-			word = (word & ~(0xFFULL << shift)) | ((uint64_t)repl[i + j] << shift);
-		}
-		ml_phys_write_double(paddr - (target - wordVa), word);
-		i += n;
-	}
-}
-static bool h6Same(uint64_t target, const uint8_t *b, unsigned len)
-{
-	const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)target;
-	for (unsigned i = 0; i < len; i++) if (t[i] != b[i]) return false;
-	return true;
-}
-// Restaura bytes stock y los relee; false si no quedaron confirmados.
-static bool h6Restore(uint64_t target, const uint8_t *stock, unsigned len)
-{
-	h6Raw(target, stock, len);
-	return h6Same(target, stock, len);
-}
-// Parche de 16 B (movabs rax,stub; jmp rax; 4 NOP) en dos palabras de 8 B: o completo o stock exacto.
-static bool h6Patch16(uint64_t target, const uint8_t *stock, void *stub)
-{
-	uint8_t code[16];
-	code[0] = 0x48; code[1] = 0xB8;
-	uint64_t a = (uint64_t)(uintptr_t)stub;
-	for (unsigned i = 0; i < 8; i++) code[2 + i] = (uint8_t)(a >> (8 * i));
-	code[10] = 0xFF; code[11] = 0xE0;
-	code[12] = code[13] = code[14] = code[15] = 0x90;
-	h6Raw(target, code, 8);
-	if (h6Same(target, code, 8)) {
-		h6Raw(target + 8, code + 8, 8);
-		if (h6Same(target, code, 16)) return true;
-	}
-	// fallo en alguna palabra: volver a stock exacto (primera palabra y despues la segunda) y releer
-	bool r1 = h6Restore(target, stock, 8);
-	bool r2 = h6Restore(target + 8, stock + 8, 8);
-	if (!(r1 && r2 && h6Same(target, stock, 16))) gH6RestoreFail = 1;
-	return false;
-}
-static bool h6Install(uint64_t collectionBase)
-{
-	static const uint8_t pro[12] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54 };
-	static const uint8_t st16[16] = { 0x41, 0x8B, 0x84, 0x24, 0x50, 0x2E, 0x00, 0x00,
-	                                  0x41, 0x8B, 0xBC, 0x84, 0xD8, 0x54, 0x00, 0x00 };
-	const uint64_t fb = collectionBase + kFbCollectionVmaddr;
-	const uint64_t tg[4] = { fb + 0x14e7ccULL, fb + 0xae368ULL, fb + 0xaf7d9ULL, fb + 0x15e662ULL };
-	void *const fn[3] = { (void *)(uintptr_t)&rceH6Vl, (void *)(uintptr_t)&rceH6Odm, (void *)(uintptr_t)&rceH6Dsc };
-	gH6Tried = 1;
-	gH6Fb = fb;
-	gH6Vl1 = H6_SENT; gH6Vl2 = H6_SENT; gH6Tag = 0; gH6Pipe = 0;
-	gH6VlCont = tg[0] + 12; gH6OdmCont = tg[1] + 12; gH6DscCont = tg[2] + 12;
-	gH6StubCont = tg[3] + 16;
-	// Prevalidacion de los 4 puntos antes de escribir nada.
-	for (unsigned p = 0; p < 3; p++)
-		if (!h6Same(tg[p], pro, 12) || *(const volatile uint8_t *)(uintptr_t)(tg[p] + 12) != 0x53) {
-			gH6Why = p + 1; return false;
-		}
-	if (!h6Same(tg[3], st16, 16) || *(const volatile uint8_t *)(uintptr_t)(tg[3] + 16) != 0xE8) {
-		gH6Why = 4; return false;
-	}
-	// Tres hooks y al final el stub (solo si los tres quedaron bien).
-	int failed = -1;
-	for (unsigned p = 0; p < 3; p++) {
-		char d[64];
-		if (!rcePatchJump(tg[p], pro, 12, fn[p], d, sizeof(d))) { failed = (int)p; break; }
-	}
-	if (failed < 0 && !h6Patch16(tg[3], st16, (void *)(uintptr_t)&rceH6Stub)) failed = 3;
-	if (failed < 0) return true;
-	// Deshacer en orden inverso (el stub ya queda stock dentro de h6Patch16); el hook que fallo
-	// tambien se restaura: la prevalidacion garantiza que sus bytes eran stock.
-	for (int p = (failed < 3 ? failed : 2); p >= 0; p--)
-		if (!h6Restore(tg[p], pro, 12)) gH6RestoreFail = 1;
-	gH6Why = (uint32_t)failed + 1;
-	return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -3552,9 +2667,9 @@ static inline bool flipOpt1Canon(uint64_t p) { return p >= 0xFFFF800000000000ULL
 
 static bool flipOpt1Verify(uint64_t collectionBase, void *self, uint64_t fbObj, char *dbg, size_t dbgLen)
 {
-	const uint64_t x = collectionBase + kX5000Vmaddr;
-	const uint64_t vt = x + 0x242830ULL;
-	const uint64_t f = x + 0x62c08ULL;
+	const uint64_t x = gX5000Base;
+	const uint64_t vt = x + 0x242830ULL;  // dato/vtable: no se traduce
+	const uint64_t f = x + x5(0x62c08ULL);
 	static const uint8_t stock8[8] = { 0x55, 0x48, 0x89, 0xE5, 0x31, 0xC0, 0x5D, 0xC3 };
 	static const uint8_t nextProl[7] = { 0x55, 0x48, 0x89, 0xE5, 0x48, 0x8D, 0x3D };
 	(void)vt;
@@ -3578,7 +2693,7 @@ static bool flipOpt1Verify(uint64_t collectionBase, void *self, uint64_t fbObj, 
 	}
 	// Ficha 0027 (i): objeto AmdDalHelper = *(fbObj+0x8a50) (fbObj = objeto servicio,
 	// fbImg = imagen X6000FB); su vtable v2 debe ser fbImg+0x29e008 y *(v2+0x190) == fbImg+0x4a190.
-	const uint64_t fbImg = gHwBase + kFbCollectionVmaddr;
+	const uint64_t fbImg = gFbBase;
 	const uint64_t hlp = *(const volatile uint64_t *)(uintptr_t)(fbObj + 0x8a50ULL);
 	if (!flipOpt1Canon(hlp)) {
 		snprintf(dbg, dbgLen, "helper=%llx", (unsigned long long)hlp);
@@ -3599,8 +2714,8 @@ static bool flipOpt1Verify(uint64_t collectionBase, void *self, uint64_t fbObj, 
 	// Vecinos del vtable (apple/AMDRadeonX5000:0x242800/0x242808):
 	// 0x242800 -> writeVblankFlipElement (x+0x6229e),
 	// 0x242808 -> writeFlipParameters (x+0x627f8).
-	if (*(const volatile uint64_t *)(uintptr_t)(x + 0x242800ULL) != x + 0x6229eULL ||
-	    *(const volatile uint64_t *)(uintptr_t)(x + 0x242808ULL) != x + 0x627f8ULL) {
+	if (*(const volatile uint64_t *)(uintptr_t)(x + 0x242800ULL) != x + x5(0x6229eULL) ||
+	    *(const volatile uint64_t *)(uintptr_t)(x + 0x242808ULL) != x + x5(0x627f8ULL)) {
 		snprintf(dbg, dbgLen, "vtvecinos");
 		return false;
 	}
@@ -3610,13 +2725,13 @@ static bool flipOpt1Verify(uint64_t collectionBase, void *self, uint64_t fbObj, 
 			snprintf(dbg, dbgLen, "b62c08+%u=%02x", i, (unsigned)fp[i]);
 			return false;
 		}
-	const volatile uint8_t *prev = (const volatile uint8_t *)(uintptr_t)(x + 0x62c00ULL);
+	const volatile uint8_t *prev = (const volatile uint8_t *)(uintptr_t)(x + x5(0x62c00ULL));
 	for (unsigned i = 0; i < 8; i++)
 		if (prev[i] != stock8[i]) {
 			snprintf(dbg, dbgLen, "b62c00+%u=%02x", i, (unsigned)prev[i]);
 			return false;
 		}
-	const volatile uint8_t *next = (const volatile uint8_t *)(uintptr_t)(x + 0x62c10ULL);
+	const volatile uint8_t *next = (const volatile uint8_t *)(uintptr_t)(x + x5(0x62c10ULL));
 	for (unsigned i = 0; i < 7; i++)
 		if (next[i] != nextProl[i]) {
 			snprintf(dbg, dbgLen, "b62c10+%u=%02x", i, (unsigned)next[i]);
@@ -3627,7 +2742,7 @@ static bool flipOpt1Verify(uint64_t collectionBase, void *self, uint64_t fbObj, 
 
 static bool flipOpt1Patch258(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
-	const uint64_t f = collectionBase + kX5000Vmaddr + 0x62c08ULL;
+	const uint64_t f = gX5000Base + x5(0x62c08ULL);
 	static const uint8_t stock[8] = { 0x55, 0x48, 0x89, 0xE5, 0x31, 0xC0, 0x5D, 0xC3 };
 	static const uint8_t repl[8] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x90, 0x90 };
 	if (!rcePatchBytes(f, stock, repl, 8, dbg, dbgLen)) return false;
@@ -3643,7 +2758,7 @@ static bool flipOpt1Patch258(uint64_t collectionBase, char *dbg, size_t dbgLen)
 
 static bool flipOpt1Restore258(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
-	const uint64_t f = collectionBase + kX5000Vmaddr + 0x62c08ULL;
+	const uint64_t f = gX5000Base + x5(0x62c08ULL);
 	static const uint8_t stock[8] = { 0x55, 0x48, 0x89, 0xE5, 0x31, 0xC0, 0x5D, 0xC3 };
 	static const uint8_t repl[8] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x90, 0x90 };
 	const volatile uint8_t *fp = (const volatile uint8_t *)(uintptr_t)f;
@@ -3669,8 +2784,8 @@ static bool flipOpt1Restore258(uint64_t collectionBase, char *dbg, size_t dbgLen
 
 static bool flipOpt1RestoreDalUpd(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
-	const uint64_t slot = collectionBase + kFbCollectionVmaddr + 0x29e198ULL;
-	const uint64_t orig = collectionBase + kFbCollectionVmaddr + 0x4a190ULL;
+	const uint64_t slot = gFbBase + 0x29e198ULL;
+	const uint64_t orig = gFbBase + 0x4a190ULL;
 	const uint64_t repl = (uint64_t)(uintptr_t)&rceDalUpd;
 	uint64_t cur = *(const volatile uint64_t *)(uintptr_t)slot;
 	if (cur == orig) { gDalUpdHookOk = 0; return true; }
@@ -3692,7 +2807,7 @@ static bool flipOpt1RestoreDalUpd(uint64_t collectionBase, char *dbg, size_t dbg
 
 static bool flipOpt1DalUpdInstall(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
-	const uint64_t fb = collectionBase + kFbCollectionVmaddr;
+	const uint64_t fb = gFbBase;
 	const uint64_t slot = fb + 0x29e198ULL;
 	const uint64_t orig = fb + 0x4a190ULL;
 	static const uint8_t stock16[16] = { 0x55, 0x48, 0x89, 0xE5, 0x48, 0x85, 0xF6, 0x74,
@@ -3774,7 +2889,7 @@ static void flipOpt1Chain(void *self, uint64_t fbObj)
 	gFlipOpt1VerOk = 1;
 	// Se rellena tambien en exito: valores leidos (vt258 y base x) para ver el delta.
 	{
-		const uint64_t x = cb + kX5000Vmaddr;
+		const uint64_t x = gX5000Base;
 		const uint64_t vtr = *(const volatile uint64_t *)self;
 		snprintf(gFlipOpt1Why, sizeof(gFlipOpt1Why), "vt258=%llx x=%llx",
 		         (unsigned long long)*(const volatile uint64_t *)(uintptr_t)(vtr + 0x258ULL),
@@ -3896,7 +3011,7 @@ RCE_EARLY_HOOK(rceCail, rceCailOrig, "cail")
 static bool patchAccelEarlyProbe(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (!gAccEarly) { snprintf(dbg, dbgLen, "off"); return true; }
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	static const uint8_t statP[15] = {0x55,0x48,0x89,0xE5,0x41,0x56,0x53,0x49,0x89,0xFE,0xBF,0x40,0x00,0x00,0x00};
 	static const uint8_t hwhP[15]  = {0x55,0x48,0x89,0xE5,0x41,0x56,0x53,0x49,0x89,0xFE,0xBF,0x20,0x00,0x00,0x00};
 	static const uint8_t hwiP[15]  = {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48,0x83,0xEC,0x10};
@@ -3918,27 +3033,27 @@ static bool patchAccelEarlyProbe(uint64_t collectionBase, char *dbg, size_t dbgL
 	const char *bad = nullptr;
 	uint64_t badOff = 0;
 	for (unsigned i = 0; i < sizeof(sites) / sizeof(sites[0]) && !bad; i++) {
-		const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)(x + sites[i].off);
+		const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)(x + x5(sites[i].off));
 		for (unsigned k = 0; k < sites[i].n; k++)
 			if (t[k] != sites[i].st[k]) { bad = sites[i].what; badOff = sites[i].off; break; }
 	}
 	if (bad) { snprintf(dbg, dbgLen, "stock-%s@0x%llx", bad, (unsigned long long)badOff); return false; }
 
-	gStatCont    = x + 0x5CB5ULL;
-	gHwhCont     = x + 0x5CFFULL;
-	gHwiCont     = x + 0x5D53ULL;
-	gGfxInitCont = x + 0x62D3AULL;
-	gRegBasesCont = x + 0x5E4C8ULL;
-	gHwWarkCont   = x + 0x6317BULL;
-	gSetVmCont    = x + 0x63164ULL;
-	gCailCont     = x + 0x7448EULL;
+	gStatCont    = x5at(x, 0x5CB5ULL);
+	gHwhCont     = x5at(x, 0x5CFFULL);
+	gHwiCont     = x5at(x, 0x5D53ULL);
+	gGfxInitCont = x5at(x, 0x62D3AULL);
+	gRegBasesCont = x5at(x, 0x5E4C8ULL);
+	gHwWarkCont   = x5at(x, 0x6317BULL);
+	gSetVmCont    = x5at(x, 0x63164ULL);
+	gCailCont     = x5at(x, 0x7448EULL);
 	char one[96];
 	char fail[128]; fail[0] = 0;
 	bool ok = true;
 	unsigned done = 0, total = 0;
 	for (unsigned i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
 		total++;
-		if (rcePatchJump(x + sites[i].off, sites[i].st, sites[i].n, sites[i].stub, one, sizeof(one)))
+		if (rcePatchJump(x5at(x, sites[i].off), sites[i].st, sites[i].n, sites[i].stub, one, sizeof(one)))
 			done++;
 		else {
 			ok = false;
@@ -3963,14 +3078,14 @@ static bool patchNoHangLog(uint64_t collectionBase, char *dbg, size_t dbgLen)
 	if (gHangLog) { snprintf(dbg, dbgLen, "off"); return true; }
 	static const uint8_t stock[6] = { 0x0F, 0x84, 0xEE, 0x01, 0x00, 0x00 };
 	static const uint8_t repl[6]  = { 0xE9, 0xEF, 0x01, 0x00, 0x00, 0x90 };
-	return rcePatchBytes(collectionBase + kX5000Vmaddr + 0x64468ULL, stock, repl, sizeof(stock), dbg, dbgLen);
+	return rcePatchBytes(x5at(gX5000Base, 0x64468), stock, repl, sizeof(stock), dbg, dbgLen);
 }
 
 static bool patchAccelStartSurvive(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	static const uint8_t stock[8] = { 0x4C, 0x8B, 0xA3, 0xA0, 0x1E, 0x00, 0x00, 0xE8 };
 	static const uint8_t repl[8]  = { 0x44, 0x89, 0xF8, 0xE9, 0x83, 0x00, 0x00, 0x00 };
-	return rcePatchBytes(collectionBase + kX5000Vmaddr + 0x1486ULL, stock, repl, sizeof(stock), dbg, dbgLen);
+	return rcePatchBytes(x5at(gX5000Base, 0x1486), stock, repl, sizeof(stock), dbg, dbgLen);
 }
 
 // ---------------------------------------------------------------------------
@@ -4017,8 +3132,8 @@ static bool patchFramebufferPowerUpGuard(uint64_t collectionBase, char *dbg, siz
 	static const uint8_t stock[12] = {
 		0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54
 	};
-	gFbPowerUpCont = collectionBase + kFbCollectionVmaddr + 0x4D680ULL;
-	return rcePatchJump(collectionBase + kFbCollectionVmaddr + 0x4D674ULL, stock,
+	gFbPowerUpCont = gFbBase + 0x4D680ULL;
+	return rcePatchJump(gFbBase + 0x4D674ULL, stock,
 	                    sizeof(stock), (void *)(uintptr_t)&rceFbPowerUp, dbg, dbgLen);
 }
 
@@ -4116,7 +3231,7 @@ extern "C" uint64_t rceIhEnable(void *dev, void *ring)
 static bool patchIhHooks(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (gNoIhHook) { snprintf(dbg, dbgLen, "off"); return true; }
-	const uint64_t fb = collectionBase + kFbCollectionVmaddr;
+	const uint64_t fb = gFbBase;
 	static const uint8_t gpStock[13] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50, 0x48, 0x89, 0xF3 };
 	static const uint8_t srStock[12] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x50, 0x89, 0xD3 };
 	char d1[64], d2[64];
@@ -4217,17 +3332,17 @@ extern "C" void rceHwDis(void *self)
 static bool patchIrqHooks(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (gNoWakeFix) { snprintf(dbg, dbgLen, "off"); return true; }
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	static const uint8_t siStock[14] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x48, 0x89, 0xFB };
 	static const uint8_t enStock[14] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x56, 0x53, 0xF6, 0x87, 0x19, 0x03, 0x00, 0x00, 0x01 };
 	static const uint8_t diStock[13] = { 0xF6, 0x87, 0x19, 0x03, 0x00, 0x00, 0x01, 0x74, 0x50, 0x55, 0x48, 0x89, 0xE5 };
 	char d1[48], d2[48], d3[48];
-	gSiCont = x + 0x5678ULL + 14;
-	gHwEnCont = x + 0x736a2ULL + 14;
-	gHwDisCont = x + 0x7370cULL + 13;
-	bool a = rcePatchJump(x + 0x5678ULL, siStock, sizeof(siStock), (void *)(uintptr_t)&rceSetInt, d1, sizeof(d1));
-	bool b = rcePatchJump(x + 0x736a2ULL, enStock, sizeof(enStock), (void *)(uintptr_t)&rceHwEn, d2, sizeof(d2));
-	bool c = rcePatchJump(x + 0x7370cULL, diStock, sizeof(diStock), (void *)(uintptr_t)&rceHwDis, d3, sizeof(d3));
+	gSiCont = x5at(x, 0x5686ULL);
+	gHwEnCont = x5at(x, 0x736b0ULL);
+	gHwDisCont = x5at(x, 0x73719ULL);
+	bool a = rcePatchJump(x5at(x, 0x5678), siStock, sizeof(siStock), (void *)(uintptr_t)&rceSetInt, d1, sizeof(d1));
+	bool b = rcePatchJump(x5at(x, 0x736a2), enStock, sizeof(enStock), (void *)(uintptr_t)&rceHwEn, d2, sizeof(d2));
+	bool c = rcePatchJump(x5at(x, 0x7370c), diStock, sizeof(diStock), (void *)(uintptr_t)&rceHwDis, d3, sizeof(d3));
 	snprintf(dbg, dbgLen, "si=%s en=%s di=%s", a ? "ok" : d1, b ? "ok" : d2, c ? "ok" : d3);
 	return a && b && c;
 }
@@ -4302,17 +3417,17 @@ extern "C" void rceTsAdv(void *sched)
 static bool patchTsHooks(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (gNoTsProbe) { snprintf(dbg, dbgLen, "off"); return true; }
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	static const uint8_t cbStock[17] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53, 0x8B, 0x87, 0x80, 0x00, 0x00, 0x00 };
 	static const uint8_t upStock[12] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54 };
 	static const uint8_t adStock[14] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x56, 0x53, 0x48, 0x89, 0xFB, 0x48, 0x8B, 0x7F, 0x48 };
 	char d1[48], d2[48], d3[48];
-	gTsCbCont = x + 0x4d34eULL + 17;
-	gTsUpCont = x + 0x5b36aULL + 12;
-	gTsAdvCont = x + 0x5b826ULL + 14;
-	bool a = rcePatchJump(x + 0x4d34eULL, cbStock, sizeof(cbStock), (void *)(uintptr_t)&rceTsCb, d1, sizeof(d1));
-	bool b = rcePatchJump(x + 0x5b36aULL, upStock, sizeof(upStock), (void *)(uintptr_t)&rceTsUp, d2, sizeof(d2));
-	bool c = rcePatchJump(x + 0x5b826ULL, adStock, sizeof(adStock), (void *)(uintptr_t)&rceTsAdv, d3, sizeof(d3));
+	gTsCbCont = x5at(x, 0x4d35fULL);
+	gTsUpCont = x5at(x, 0x5b376ULL);
+	gTsAdvCont = x5at(x, 0x5b834ULL);
+	bool a = rcePatchJump(x5at(x, 0x4d34e), cbStock, sizeof(cbStock), (void *)(uintptr_t)&rceTsCb, d1, sizeof(d1));
+	bool b = rcePatchJump(x5at(x, 0x5b36a), upStock, sizeof(upStock), (void *)(uintptr_t)&rceTsUp, d2, sizeof(d2));
+	bool c = rcePatchJump(x5at(x, 0x5b826), adStock, sizeof(adStock), (void *)(uintptr_t)&rceTsAdv, d3, sizeof(d3));
 	snprintf(dbg, dbgLen, "cb=%s up=%s ad=%s", a ? "ok" : d1, b ? "ok" : d2, c ? "ok" : d3);
 	return a && b && c;
 }
@@ -4334,7 +3449,7 @@ static bool patchTsHooks(uint64_t collectionBase, char *dbg, size_t dbgLen)
 static bool patchAsicInfoRenoir(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (gNoAsic) { snprintf(dbg, dbgLen, "off"); return true; }
-	const uint64_t fb = collectionBase + kFbCollectionVmaddr;
+	const uint64_t fb = gFbBase;
 
 	static const uint8_t famStock[7] = { 0xC7, 0x43, 0x60, 0x8F, 0x00, 0x00, 0x00 };
 	static const uint8_t famRepl[7]  = { 0xC7, 0x43, 0x60, 0x8E, 0x00, 0x00, 0x00 };
@@ -4814,9 +3929,9 @@ static void mdPublish(void)
 		if (gMdNeedBanner) {
 			gMdNeedBanner = 0;
 			uint64_t c = 0;
-			if (gMpPrepCont && gRceCollBase) c = gMpPrepCont - (gRceCollBase + kX5000Vmaddr);
+			if (gMpPrepCont && gRceCollBase) c = gMpPrepCont - (gX5000Base);
 			uint64_t rc = 0;
-			if (gMdRsCont && gRceCollBase) rc = gMdRsCont - (gRceCollBase + kX5000Vmaddr);
+			if (gMdRsCont && gRceCollBase) rc = gMdRsCont - (gX5000Base);
 			int bn = snprintf(out, sizeof(out),
 			                  "MPV on=%d inst=%s rs_inst=%s pte=%d ref=%d hookbit=%d thr=%d cont=%llx rscont=%llx",
 			                  gMapDirty ? 1 : 0, gMdInstallDbg, gMdRsDbg,
@@ -5138,7 +4253,6 @@ extern "C" uint64_t rceAcStart(void *a, void *a1, void *a2, void *a3)
 	gAccelObj = a;
 	unsigned waited = 0;
 	while (!gAccPatchesDone && waited < 15000) { IOSleep(10); waited += 10; }
-	gAcStartGo = true;
 	if (waited) { char w[48]; snprintf(w, sizeof(w), "start-wait:%u%s", waited, gAccPatchesDone ? "" : "!"); accMark(w); }
 	static bool pwrDone; if (!pwrDone) { pwrDone = true; sdmaPowerUp(); }
 	accMark("start-in");
@@ -5250,7 +4364,7 @@ extern "C" uint64_t rceAcAlign(void *a, void *a1, void *a2, void *a3)
  static bool patchAccelPhaseProbe(uint64_t collectionBase, char *dbg, size_t dbgLen)
  {
  	if (!gAccProbe || gNoAccProbe) { snprintf(dbg, dbgLen, "off"); return true; }
- 	const uint64_t x = collectionBase + kX5000Vmaddr;
+ 	const uint64_t x = gX5000Base;
  	static const uint8_t s12[12] = {
  		0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54
  	};
@@ -5272,8 +4386,12 @@ extern "C" uint64_t rceAcAlign(void *a, void *a1, void *a2, void *a3)
  	static const uint8_t sAlign[12] = {
  		0x55, 0x48, 0x89, 0xE5, 0x53, 0x50, 0x48, 0x89, 0xFB, 0x48, 0x8B, 0x07
  	};
- 	gDispNwAddr = x + 0x611E8ULL;     // AMDRadeonX5000_AMDGFX9Display::nw
- 	gDceDispVtbl = x + 0x242248ULL;   // __ZTV28AMDRadeonX5000_AMDDCEDisplay
+ 	{
+ 		uint64_t nw = x5at(x, 0x611E8ULL);   // AMDRadeonX5000_AMDGFX9Display::nw
+ 		if (!nw) { snprintf(dbg, dbgLen, "x5-611e8"); return false; }
+ 		gDispNwAddr = nw;
+ 	}
+ 	gDceDispVtbl = x + x5(0x242248ULL);   // __ZTV28AMDRadeonX5000_AMDDCEDisplay (dato: x5 identidad)
  	struct Probe {
  		uint64_t off;
  		uint64_t contOff;
@@ -5299,8 +4417,8 @@ extern "C" uint64_t rceAcAlign(void *a, void *a1, void *a2, void *a3)
  	for (unsigned i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
  		bool core = (i == 0 || i == 4 || i == 5 || i == 6); // start, stop, configureDevice, powerUpHW
  		if (!core && !gAccProbeAll) continue;
- 		*probes[i].cont = x + probes[i].contOff;
- 		if (!rcePatchJump(x + probes[i].off, probes[i].stock, 12, probes[i].stub, d2, sizeof(d2))) {
+ 		*probes[i].cont = x5at(x, probes[i].contOff);
+ 		if (!rcePatchJump(x5at(x, probes[i].off), probes[i].stock, 12, probes[i].stub, d2, sizeof(d2))) {
  			snprintf(dbg, dbgLen, "accp@0x%llx %s", (unsigned long long)probes[i].off, d2);
  			return false;
  		}
@@ -5776,7 +4894,6 @@ static void ctxRepFail(uint32_t why, uint32_t hub, uint32_t vmid,
                        uint32_t sRead, uint32_t sExp,
                        uint32_t eRead, uint32_t eExp)
 {
-	if (why >= 1 && why <= 11) repHit(&gRepCntCf[why], &gRepFirstCf[why]);
 	uint32_t nf = gCtxRepFail + 1;
 	gCtxRepFail = nf;
 	char m[224];
@@ -5872,8 +4989,6 @@ extern "C" uint32_t ctxRepairBlocked(void *ctx)
 		}
 	}
 	if (!hit) return 0;
-	repHit(&gRepCntGate, &gRepFirstGate);
-	if (gSleeping) repHit(&gRepCntGateSleep, &gRepFirstGateSleep);
 	uint32_t nd = gCtxRepDrop + 1;
 	gCtxRepDrop = nd;
 	char m[160];
@@ -5990,12 +5105,12 @@ static void gfxInvCpuBlocks(uint32_t *dst, uint32_t n)
 			nc = 0;
 			mk = "gfxinv:cpu=off noinv";
 		} else {
-			uint64_t x = gHwBase + kX5000Vmaddr;
+			uint64_t x = gX5000Base;
 			bool ok = gHwBase &&
-			          *(const volatile uint8_t *)(uintptr_t)(x + 0x73ea4ULL) == 0x48 &&
-			          *(const volatile uint8_t *)(uintptr_t)(x + 0x73ea5ULL) == 0xB8 &&
-			          *(const volatile uint8_t *)(uintptr_t)(x + 0xb736ULL) == 0x48 &&
-			          *(const volatile uint8_t *)(uintptr_t)(x + 0xb737ULL) == 0xB8;
+			          *(const volatile uint8_t *)(uintptr_t)(x + x5(0x73ea4)) == 0x48 &&
+			          *(const volatile uint8_t *)(uintptr_t)(x + x5(0x73ea5)) == 0xB8 &&
+			          *(const volatile uint8_t *)(uintptr_t)(x + x5(0xb736)) == 0x48 &&
+			          *(const volatile uint8_t *)(uintptr_t)(x + x5(0xb737)) == 0xB8;
 			nc = ok ? 1 : 0;
 			mk = ok ? "gfxinv:cpu=on" : "gfxinv:cpu=off guard";
 		}
@@ -6012,7 +5127,6 @@ static void gfxInvCpuBlocks(uint32_t *dst, uint32_t n)
 		uint32_t *k = dst + b, reg = k[16] >> 2;
 		if (k[15] != 0x30000008u || reg < 0x2000u + 0x8b5u || reg > 0x2000u + 0x8c6u) continue;
 		if (gSleeping || gCtxInReset != 0 || !gBar5 || gBar5Len <= 0x28eaULL || !gcReadable(gBar5)) {
-			if (gSleeping) repSite(RP_S_TLB);
 			__atomic_fetch_add(&gGfxInvSkip, 1u, __ATOMIC_RELAXED);
 			continue;
 		}
@@ -6052,8 +5166,6 @@ __asm__(
 extern "C" uint64_t rceCtxRep(void *vmm, void *ctx, unsigned *vmidp, void *ch, void *ev1, void *pb)
 {
 	uint64_t r = rceCtxRepOrig(vmm, ctx, vmidp, ch, ev1, pb);
-	repHit(&gRepCntCtxRep, &gRepFirstCtxRep);
-	if (gSleeping) repHit(&gRepCntCtxSleep, &gRepFirstCtxSleep);
 	uint32_t hub = ctxChannelHub(ch);
 	uint32_t vmid = vmidp ? *vmidp : 0;
 	if (!ctx) {
@@ -6222,7 +5334,7 @@ extern "C" void rceCtxRstReplay(void *self)
 static bool patchCtxRepair(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (gNoVramFix || gNoCtxRepair || gCtxProbe) { snprintf(dbg, dbgLen, "off"); return true; }
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	static const uint8_t s12[12] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54 };
 	static const uint8_t gate12[12] = { 0x4C, 0x8D, 0xA5, 0xC8, 0xFE, 0xFF, 0xFF, 0xBE, 0xE8, 0x00, 0x00, 0x00 };
 	static const uint8_t gateCont[3] = { 0x4C, 0x89, 0xE7 };
@@ -6237,41 +5349,41 @@ static bool patchCtxRepair(uint64_t collectionBase, char *dbg, size_t dbgLen)
 		{ 0xb736ULL, s12, 12, "b736" },
 	};
 	for (unsigned i = 0; i < sizeof(sites) / sizeof(sites[0]); i++) {
-		const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)(x + sites[i].off);
+		const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)(x + x5(sites[i].off));
 		for (unsigned k = 0; k < sites[i].n; k++)
 			if (t[k] != sites[i].st[k]) {
 				snprintf(dbg, dbgLen, "stock %s+%u=0x%02x", sites[i].name, k, (unsigned)t[k]);
 				return false;
 			}
 	}
-	const volatile uint8_t *c1 = (const volatile uint8_t *)(uintptr_t)(x + 0x58442ULL);
-	const volatile uint8_t *c2 = (const volatile uint8_t *)(uintptr_t)(x + 0xae85ULL);
-	const volatile uint8_t *c3 = (const volatile uint8_t *)(uintptr_t)(x + 0x73eb0ULL);
-	const volatile uint8_t *c4 = (const volatile uint8_t *)(uintptr_t)(x + 0xb742ULL);
+	const volatile uint8_t *c1 = (const volatile uint8_t *)(uintptr_t)(x + x5(0x58442));
+	const volatile uint8_t *c2 = (const volatile uint8_t *)(uintptr_t)(x + x5(0xae85));
+	const volatile uint8_t *c3 = (const volatile uint8_t *)(uintptr_t)(x + x5(0x73eb0));
+	const volatile uint8_t *c4 = (const volatile uint8_t *)(uintptr_t)(x + x5(0xb742));
 	if (c1[0] != 0x53) { snprintf(dbg, dbgLen, "cont 58442=0x%02x", (unsigned)c1[0]); return false; }
 	for (unsigned k = 0; k < sizeof(gateCont); k++)
 		if (c2[k] != gateCont[k]) { snprintf(dbg, dbgLen, "cont ae85+%u=0x%02x", k, (unsigned)c2[k]); return false; }
 	if (c3[0] != 0x53) { snprintf(dbg, dbgLen, "cont 73eb0=0x%02x", (unsigned)c3[0]); return false; }
 	if (c4[0] != 0x53) { snprintf(dbg, dbgLen, "cont b742=0x%02x", (unsigned)c4[0]); return false; }
-	const volatile uint8_t *ep = (const volatile uint8_t *)(uintptr_t)(x + 0xb1e7ULL);
+	const volatile uint8_t *ep = (const volatile uint8_t *)(uintptr_t)(x + x5(0xb1e7));
 	for (unsigned k = 0; k < sizeof(epi); k++)
 		if (ep[k] != epi[k]) { snprintf(dbg, dbgLen, "epi b1e7+%u=0x%02x", k, (unsigned)ep[k]); return false; }
-	gCtxRepCont = x + 0x58442ULL;
-	gCtxGateCont = x + 0xae85ULL;
-	gCtxGateEpi = x + 0xb1e7ULL;
-	gCtxRstHwCont = x + 0x73eb0ULL;
-	gCtxRstReplayCont = x + 0xb742ULL;
+	gCtxRepCont = x5at(x, 0x58442);
+	gCtxGateCont = x5at(x, 0xae85);
+	gCtxGateEpi = x5at(x, 0xb1e7);
+	gCtxRstHwCont = x5at(x, 0x73eb0);
+	gCtxRstReplayCont = x5at(x, 0xb742);
 	char d[64];
-	if (!rcePatchJump(x + 0x73ea4ULL, s12, sizeof(s12), (void *)(uintptr_t)&rceCtxRstHw, d, sizeof(d))) {
+	if (!rcePatchJump(x5at(x, 0x73ea4), s12, sizeof(s12), (void *)(uintptr_t)&rceCtxRstHw, d, sizeof(d))) {
 		snprintf(dbg, dbgLen, "jmp 73ea4 %s", d); return false;
 	}
-	if (!rcePatchJump(x + 0xb736ULL, s12, sizeof(s12), (void *)(uintptr_t)&rceCtxRstReplay, d, sizeof(d))) {
+	if (!rcePatchJump(x5at(x, 0xb736), s12, sizeof(s12), (void *)(uintptr_t)&rceCtxRstReplay, d, sizeof(d))) {
 		snprintf(dbg, dbgLen, "jmp b736 %s", d); return false;
 	}
-	if (!rcePatchJump(x + 0xae79ULL, gate12, sizeof(gate12), (void *)(uintptr_t)&rceCtxGate, d, sizeof(d))) {
+	if (!rcePatchJump(x5at(x, 0xae79), gate12, sizeof(gate12), (void *)(uintptr_t)&rceCtxGate, d, sizeof(d))) {
 		snprintf(dbg, dbgLen, "jmp ae79 %s", d); return false;
 	}
-	if (!rcePatchJump(x + 0x58436ULL, s12, sizeof(s12), (void *)(uintptr_t)&rceCtxRep, d, sizeof(d))) {
+	if (!rcePatchJump(x5at(x, 0x58436), s12, sizeof(s12), (void *)(uintptr_t)&rceCtxRep, d, sizeof(d))) {
 		snprintf(dbg, dbgLen, "jmp 58436 %s", d); return false;
 	}
 	snprintf(dbg, dbgLen, "4/4");
@@ -6281,25 +5393,25 @@ static bool patchCtxRepair(uint64_t collectionBase, char *dbg, size_t dbgLen)
 static bool patchCtxProbe(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (!gCtxProbe) { if (dbgLen) dbg[0] = 0; return true; }
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	static const uint8_t stock12[12] = {
 		0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54
 	};
-	const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)(x + 0x58436ULL);
+	const volatile uint8_t *t = (const volatile uint8_t *)(uintptr_t)(x + x5(0x58436));
 	for (unsigned i = 0; i < sizeof(stock12); i++)
 		if (t[i] != stock12[i]) {
 			snprintf(dbg, dbgLen, "stock 58436+%u=0x%02x", i, (unsigned)t[i]);
 			ctxAdd(ctxUptimeMs(), "init:FAIL %s", dbg);
 			return false;
 		}
-	const volatile uint8_t *c = (const volatile uint8_t *)(uintptr_t)(x + 0x58442ULL);
+	const volatile uint8_t *c = (const volatile uint8_t *)(uintptr_t)(x + x5(0x58442));
 	if (c[0] != 0x53) {
 		snprintf(dbg, dbgLen, "cont 58442=0x%02x", (unsigned)c[0]);
 		ctxAdd(ctxUptimeMs(), "init:FAIL %s", dbg);
 		return false;
 	}
-	gAssignVmidCont = x + 0x58442ULL;
-	if (!rcePatchJump(x + 0x58436ULL, stock12, sizeof(stock12),
+	gAssignVmidCont = x5at(x, 0x58442);
+	if (!rcePatchJump(x5at(x, 0x58436), stock12, sizeof(stock12),
 	                  (void *)(uintptr_t)&rceAssignVmid, dbg, dbgLen)) {
 		ctxAdd(ctxUptimeMs(), "init:FAIL patch %s", dbg);
 		return false;
@@ -6606,8 +5718,10 @@ static bool patchGlBudget(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (gNoGlBudget && gNoRbPlus) { snprintf(dbg, dbgLen, "off"); return true; }
 	static const uint8_t stock[14] = {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48,0x85,0xF6};
-	uint64_t target = collectionBase + kX5000Vmaddr + 0xE100ULL;
-	gHwInfoCont = target + 14;
+	uint64_t target = x5at(gX5000Base, 0xE100);
+	uint64_t cont = x5at(gX5000Base, 0xe10eULL);
+	if (!target || !cont) { snprintf(dbg, dbgLen, "x5-E100"); return false; }
+	gHwInfoCont = cont;
 	return rcePatchJump(target, stock, sizeof(stock), (void *)(uintptr_t)&rceHwInfo, dbg, dbgLen);
 }
 // Se llama SOLO desde accFlushThread; publica solo cuando cambian las llamadas.
@@ -6663,11 +5777,11 @@ static void accFlushThread(void *, wait_result_t)
 			// cada pagina de 4 KB y cuando, sin que la tape el churn de WindowServer.
 			char tbl[420];
 			int to = 0;
-			for (unsigned i = 0; i < 16 && to < (int)sizeof(tbl) - 40; i++) {
-				if (!gGlPageState[i]) continue;
+			for (unsigned k = 0; k < 16 && to < (int)sizeof(tbl) - 40; k++) {
+				if (!gGlPageState[k]) continue;
 				to += snprintf(tbl + to, sizeof(tbl) - (size_t)to,
 				               "T%u=%llx:p%d:%s:sz%llx@%llums;",
-				               i, (unsigned long long)gGlPageVa[i], gGlPagePid[i],
+				               k, (unsigned long long)gGlPageVa[k], gGlPagePid[k],
 				               gGlPageState[i] == 1 ? "m" : "u",
 				               (unsigned long long)gGlPageSz[i],
 				               (unsigned long long)gGlPageMs[i]);
@@ -6722,16 +5836,16 @@ static void accFlushThread(void *, wait_result_t)
 			char s6[560] = {};
 			int n6 = snprintf(s6, sizeof(s6), "ac=%d mx=%d dbg=%s AC[", gGlP2AcOk, gGlP2MxOk, gGlP2MxDbg);
 			size_t o = n6 > 0 ? ((size_t)n6 < sizeof(s6) - 1 ? (size_t)n6 : sizeof(s6) - 1) : 0;
-			for (unsigned i = 0; i < gGlAcN && i < 16 && o + 40 < sizeof(s6); i++) {
-				int n = snprintf(s6 + o, sizeof(s6) - o, "p%d=%u ", gGlAcPid[i], gGlAcCnt[i]);
+			for (unsigned k = 0; k < gGlAcN && k < 16 && o + 40 < sizeof(s6); k++) {
+				int n = snprintf(s6 + o, sizeof(s6) - o, "p%d=%u ", gGlAcPid[k], gGlAcCnt[k]);
 				o += n > 0 ? ((size_t)n < sizeof(s6) - o ? (size_t)n : sizeof(s6) - 1 - o) : 0;
 			}
 			if (o + 12 < sizeof(s6)) {
 				int n = snprintf(s6 + o, sizeof(s6) - o, "] MX[");
 				if (n > 0 && (size_t)n < sizeof(s6) - o) o += (size_t)n;
 			}
-			for (unsigned i = 0; i < gGlMxN && i < 16 && o + 40 < sizeof(s6); i++) {
-				int n = snprintf(s6 + o, sizeof(s6) - o, "p%d=%u ", gGlMxPid[i], gGlMxCnt[i]);
+			for (unsigned k = 0; k < gGlMxN && k < 16 && o + 40 < sizeof(s6); k++) {
+				int n = snprintf(s6 + o, sizeof(s6) - o, "p%d=%u ", gGlMxPid[k], gGlMxCnt[k]);
 				o += n > 0 ? ((size_t)n < sizeof(s6) - o ? (size_t)n : sizeof(s6) - 1 - o) : 0;
 			}
 			if (o + 2 < sizeof(s6))
@@ -6783,7 +5897,7 @@ static void glPrepareThread(void *, wait_result_t)
 	for (int i = 0; i < 240; i++) {
 		IOSleep(500);
 		if (uptimeSeconds() < 60) continue;
-		if (!vu) vu = gRceCollBase + kX5000Vmaddr + 0x232DC0ULL + 0x10ULL;
+		if (!vu) vu = gX5000Base + 0x232DC0ULL + 0x10ULL;
 		unsigned pins = gMvPinN > 8 ? 8 : gMvPinN;
 		if (!pins) {
 			if (logged < 3) {
@@ -6798,8 +5912,9 @@ static void glPrepareThread(void *, wait_result_t)
 		unsigned didPrep = 0;
 		typedef uint64_t (*gl_len_fn)(void *);
 		typedef bool (*gl_prep_fn)(void *);
-		gl_len_fn getlen = (gl_len_fn)(uintptr_t)(gRceCollBase + kX5000Vmaddr + 0x3A69EULL);
-		gl_prep_fn prep = (gl_prep_fn)(uintptr_t)(gRceCollBase + kX5000Vmaddr + 0x3A622ULL);
+		gl_len_fn getlen = (gl_len_fn)(uintptr_t)x5at(gX5000Base, 0x3A69EULL);
+		gl_prep_fn prep = (gl_prep_fn)(uintptr_t)x5at(gX5000Base, 0x3A622ULL);
+		if (!getlen || !prep) continue;
 		for (unsigned k = 0; k < pins; k++) {
 			uint64_t m = gMvPinMap[k], t = gMvPinTask[k], pva = gMvPinVa[k];
 			int pid = gMvPinPid[k];
@@ -7031,7 +6146,7 @@ static void mvBuild(void)
 	// gMvMap[i]+0x98; si la app murio ese map esta liberado => use-after-free => panic
 	// (Kernel-2026-12-11-120403: CR2=map+0x98, RIP dentro de mvBuild inlined en accFlushThread).
 	// Solo publica los pins copiados cuando estaban vivos.
-	unsigned n = gMvN > MV_MAX ? MV_MAX : gMvN;
+	unsigned n = (unsigned)(gMvN > MV_MAX ? MV_MAX : gMvN);
 	char b[240];
 	snprintf(b, sizeof(b), "h=%u h2=%u al=%u n=%u pin=%u pva=%llx pm=%llx pt=%llx c2=%u seq=%llu",
 	         gMvHookState, gInitHookState, gAlHookState, n, gMvPinN,
@@ -7048,6 +6163,10 @@ static void mvSummary(void)
 }
 static bool rcePatchEntryAbs(uint64_t target, void *stub, char *dbg, size_t dbgLen)
 {
+	if (target < 0xFFFFFF7E00000000ULL || target >= 0xFFFFFF8100000000ULL) {
+		snprintf(dbg, dbgLen, "bytes=target 0x%llx", (unsigned long long)target);
+		return false;
+	}
 	// v25: el valor anterior (0x41 0x52 ... 0x48 0x89) no era el prologo de este build: el real
 	// push r12 y mov r15,rcx dan 0x41 0x54 ... 0x49 0x89 0xCF. Eso hacia fallar la validacion
 	// (renoirlab-mv h2=2) y el hook nunca se instalaba.
@@ -7236,7 +6355,7 @@ extern "C" uint64_t rceGlAddCh(void *res, void *ch, uint32_t flags);
 extern "C" void rceGlMapMemLog2(void *mem, void *task, uint32_t opts);
 extern "C" void rceGlMapMem2(void);
 static uint64_t gGlAddChTarget;
-static volatile unsigned gGlAddChAll, gGlMapMem2All;
+static volatile unsigned gGlMapMem2All;
 // v15: contadores POR PID (no se truncan con el flooding); se publican en renoirlab-gl6.
 static void p2Note(int pid, int isMx)
 {
@@ -7302,7 +6421,6 @@ __asm__(
 
 extern "C" uint64_t rceGlAddCh(void *res, void *ch, uint32_t flags)
 {
-	unsigned n = ++gGlAddChAll;
 	int pid = proc_selfpid();
 	p2Note(pid, 0);
 	if (pid != 201 && pid != 0 && p2Get(pid, 0) <= 8) {
@@ -7410,7 +6528,7 @@ static void glTryInstallLastProbe(void)
 		mvSummary();
 	}
 	{
-		uint64_t x5 = gRceCollBase + kX5000Vmaddr;
+		uint64_t x5b = gX5000Base;
 		static const uint8_t sMv[12] = {
 			0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54
 		};
@@ -7418,14 +6536,14 @@ static void glTryInstallLastProbe(void)
 			0x55, 0x48, 0x89, 0xE5, 0x53, 0x50, 0x8B, 0x5F, 0x10, 0xF6, 0xC3, 0x01
 		};
 		char d3[128], d4[128];
-		gMvCont = x5 + 0x3A56CULL + 12;
-		gAgCont = x5 + 0x3AA7AULL + 12;
-		bool ok1 = rcePatchJump(x5 + 0x3A56CULL, sMv, 12, (void *)(uintptr_t)&rceMvHook, d3, sizeof(d3));
-		bool ok2 = rcePatchJump(x5 + 0x3AA7AULL, sAg, 12, (void *)(uintptr_t)&rceAgHook, d4, sizeof(d4));
+		gMvCont = x5at(x5b, 0x3A578ULL);
+		gAgCont = x5at(x5b, 0x3AA86ULL);
+		bool ok1 = rcePatchJump(x5at(x5b, 0x3A56CULL), sMv, 12, (void *)(uintptr_t)&rceMvHook, d3, sizeof(d3));
+		bool ok2 = rcePatchJump(x5at(x5b, 0x3AA7AULL), sAg, 12, (void *)(uintptr_t)&rceAgHook, d4, sizeof(d4));
 		gMvHookState = (ok1 && ok2) ? 1 : 2;
 		char d5[128];
-		gInitCont = x5 + 0x3A3C2ULL;
-		gInitHookState = rcePatchEntryAbs(x5 + 0x3A3B4ULL, (void *)(uintptr_t)&rceInitHook,
+		gInitCont = x5at(x5b, 0x3A3C2ULL);
+		gInitHookState = rcePatchEntryAbs(x5at(x5b, 0x3A3B4ULL), (void *)(uintptr_t)&rceInitHook,
 		                              d5, sizeof(d5)) ? 1 : 2;
 		mvSummary();
 	}
@@ -7578,7 +6696,7 @@ static void glFixTokenMap(uint64_t map, uint64_t task, int gate)
 	// El task tiene que ser un objeto C++ real: vptr = AMDAccelTask (X5000) o IOAccelTask (IOAccelF2).
 	// Asi nunca se camina una lista con un puntero que no sea un task.
 	uint64_t vptr = *(volatile uint64_t *)(uintptr_t)task;
-	uint64_t vtX5 = gRceCollBase + kX5000Vmaddr + 0x2324B8ULL + 0x10ULL;   // AMDAccelTask
+	uint64_t vtX5 = gX5000Base + 0x2324B8ULL + 0x10ULL;   // AMDAccelTask
 	uint64_t vtI2 = gI2SearchMap - 0x39BE8ULL + 0x7A9B8ULL + 0x10ULL;      // IOAccelTask
 	if (vptr != vtX5 && vptr != vtI2) {
 		static int once;
@@ -7607,8 +6725,7 @@ static void glFixTokenMap(uint64_t map, uint64_t task, int gate)
 	uint64_t mapva = *(volatile uint64_t *)((uint8_t *)map + 0x98);
 	// v22: maps capturados en initWithVidMemoryOptions/assignGPUVirtualAddress (los reales de X5000)
 	{
-		char ab[140];
-		uint64_t vu = (gRceCollBase ? (gRceCollBase + kX5000Vmaddr + 0x232DC0ULL + 0x10ULL) : 0);
+		uint64_t vu = (gRceCollBase ? (gX5000Base + 0x232DC0ULL + 0x10ULL) : 0);
 		for (unsigned i = 0; i < gMvN && i < MV_MAX; i++) {
 			if (gMvTask[i] != task || !gMvMap[i]) continue;
 			uint64_t m = gMvMap[i];
@@ -7668,7 +6785,7 @@ static void glFixTokenMap(uint64_t map, uint64_t task, int gate)
 			         (unsigned long long)f40, (unsigned long long)f68);
 			skMark(b);
 			// si f40/f68 apunta a un AMDAccelMemoryMap real, mostrar su VA
-			uint64_t vm = gRceCollBase + kX5000Vmaddr + 0x232DC0ULL + 0x10ULL;
+			uint64_t vm = gX5000Base + 0x232DC0ULL + 0x10ULL;
 			uint64_t cs[2] = { f40, f68 };
 			for (unsigned i = 0; i < 2; i++) {
 				uint64_t o = cs[i];
@@ -7777,8 +6894,10 @@ extern "C" uint64_t rceGlCommit(void *map)
 			uint64_t m20 = *(volatile uint64_t *)((uint8_t *)map + 0x20);
 			uint64_t m88 = *(volatile uint64_t *)((uint8_t *)map + 0x88);
 			uint64_t ln = 0;
-			if (gRceCollBase)
-				ln = ((uint64_t (*)(void *))(uintptr_t)(gRceCollBase + kX5000Vmaddr + 0x3A69EULL))((void *)map);
+			if (gRceCollBase) {
+				uint64_t lo = x5(0x3A69EULL);
+				if (lo) ln = ((uint64_t (*)(void *))(uintptr_t)(gX5000Base + lo))((void *)map);
+			}
 			// v43 (E5): 4 lecturas de solo lectura para separar H3 (VMID) y H4 (atributos)
 			// comparando este commit bueno con los MPD del hook de prepare.
 			uint64_t m18c = 0, ctx = 0, b0 = 0;
@@ -8020,7 +7139,7 @@ static unsigned mdRsOkTask(uint64_t task)
 	if (!gRceCollBase) return 1;
 	if (!pmap_find_phys(kernel_pmap, (uintptr_t)task)) return 1;
 	uint64_t vptr = *(volatile uint64_t *)(uintptr_t)task;
-	uint64_t vtX5 = gRceCollBase + kX5000Vmaddr + 0x2324B8ULL + 0x10ULL;              // AMDAccelTask
+	uint64_t vtX5 = gX5000Base + 0x2324B8ULL + 0x10ULL;              // AMDAccelTask
 	uint64_t vtI2 = gI2SearchMap ? (gI2SearchMap - 0x39BE8ULL + 0x7A9B8ULL + 0x10ULL) : 0;  // IOAccelTask
 	if (vptr != vtX5 && (!vtI2 || vptr != vtI2)) return 2;                             // no es un task
 	if (!(*(volatile uint8_t *)(uintptr_t)(task + 0x268) & 1)) return 3;               // gate=0
@@ -8144,7 +7263,7 @@ static int mdRsFind(int pid, uint64_t *taskOut, uint64_t *mapOut, uint64_t *vaOu
 		}
 	}
 	if (!map && task && mdRsOkTask(task) == 0) {          // T2: ring de init (gMvMap/gMvTask)
-		unsigned n = gMvN > MV_MAX ? MV_MAX : gMvN;
+		unsigned n = (unsigned)(gMvN > MV_MAX ? MV_MAX : gMvN);
 		for (unsigned k = 0; k < n; k++) {
 			if (gMvTask[k] != task) continue;
 			if (mdRsOkMap(gMvMap[k], task, vaOut, szOut) != 0) continue;
@@ -8544,9 +7663,11 @@ static void mdRsPteProbe(void)
 	if (!gMapDirtyPte || !gMapDirty || !gRceCollBase || !gMdMapVt) return;
 	static unsigned calls;
 	if (calls >= 8) return;
-	uint64_t ctxVt = gRceCollBase + kX5000Vmaddr + 0x23EA28ULL + 0x10ULL;   // AMDHWVMContext
+	uint64_t ctxVt = gX5000Base + 0x23EA28ULL + 0x10ULL;   // AMDHWVMContext
 	typedef uint32_t (*rs_pte_fn)(void *, uint32_t, uint64_t, uint64_t *, uint64_t *, uint64_t *, uint32_t);
-	rs_pte_fn getpte = (rs_pte_fn)(uintptr_t)(gRceCollBase + kX5000Vmaddr + 0x57138ULL);
+	uint64_t pteOff = x5(0x57138ULL);
+	if (!pteOff) return;
+	rs_pte_fn getpte = (rs_pte_fn)(uintptr_t)(gX5000Base + pteOff);
 	// v49d (D4 §3): VA de control commiteada por Apple en el MISMO ctx. El kext NO guarda un
 	// "ultimo CM por pid" estructurado (solo la linea de texto CM en renoirlab-gl5), asi que el
 	// control es esta VA FIJA (anotado en D4 §3); si nptec=0 no se puede concluir sobre H1.
@@ -8626,7 +7747,7 @@ static bool patchGlProbe(uint64_t collectionBase, char *dbg, size_t dbgLen)
 		snprintf(gGlProbeInfo, sizeof(gGlProbeInfo), "%s", dbg);
 		return true;
 	}
-	const uint64_t x = collectionBase + kX5000Vmaddr;
+	const uint64_t x = gX5000Base;
 	static const uint8_t sMap[12] = {
 		0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54
 	};
@@ -8639,42 +7760,42 @@ static bool patchGlProbe(uint64_t collectionBase, char *dbg, size_t dbgLen)
 	static const uint8_t sUpdPte[12] = {
 		0x48, 0x8B, 0x87, 0x90, 0x00, 0x00, 0x00, 0xF6, 0x80, 0x68, 0x02, 0x00
 	};
-	gGlMapCont = x + 0x569FCULL;
-	gGlUnmapCont = x + 0x56E5CULL;   // despues del sub rsp,0x28 (13 B de prologo)
-	gGlPteCont = x + 0x6EF3CULL;
-	gGlVmidCont = x + 0x55F24ULL;
-	gGlUpdPteCont = x + 0x3A96EULL;
-	gGlDmaUpdCont = x + 0x56874ULL;
-	gGlRemapCont = x + 0x38BD3ULL;    // v10: AMDAccelTask::remapMappings
-	gGlCommitCont = x + 0x3A702ULL;   // v10: AMDAccelMemoryMap::commitIntoGPUPageTable
-	gGlAddChTarget = x + 0x19124ULL;  // v14: AMDAccelResource::addToChannel
-	gGlAddChCont = x + 0x19130ULL;    // v14: cont (push rbx; push rax; mov r15d,edx)
+	gGlMapCont = x5at(x, 0x569FC);
+	gGlUnmapCont = x5at(x, 0x56E5C);   // despues del sub rsp,0x28 (13 B de prologo)
+	gGlPteCont = x5at(x, 0x6EF3C);
+	gGlVmidCont = x5at(x, 0x55F24);
+	gGlUpdPteCont = x5at(x, 0x3A96E);
+	gGlDmaUpdCont = x5at(x, 0x56874);
+	gGlRemapCont = x5at(x, 0x38BD3);    // v10: AMDAccelTask::remapMappings
+	gGlCommitCont = x5at(x, 0x3A702);   // v10: AMDAccelMemoryMap::commitIntoGPUPageTable
+	gGlAddChTarget = x5at(x, 0x19124);  // v14: AMDAccelResource::addToChannel
+	gGlAddChCont = x5at(x, 0x19130);    // v14: cont (push rbx; push rax; mov r15d,edx)
 	char d[96];
-	if (!rcePatchJump(x + 0x569F0ULL, sMap, 12, (void *)(uintptr_t)&rceGlMap, d, sizeof(d))) {
+	if (!rcePatchJump(x5at(x, 0x569F0), sMap, 12, (void *)(uintptr_t)&rceGlMap, d, sizeof(d))) {
 		snprintf(dbg, dbgLen, "probe:FAIL mapVA %s", d);
 		snprintf(gGlProbeInfo, sizeof(gGlProbeInfo), "%s", dbg); glMark(dbg); return false;
 	}
-	if (!rcePatchJump(x + 0x56E4FULL, sUnmap, 12, (void *)(uintptr_t)&rceGlUnmap, d, sizeof(d))) {
+	if (!rcePatchJump(x5at(x, 0x56E4F), sUnmap, 12, (void *)(uintptr_t)&rceGlUnmap, d, sizeof(d))) {
 		snprintf(dbg, dbgLen, "probe:FAIL unmapVA %s", d);
 		snprintf(gGlProbeInfo, sizeof(gGlProbeInfo), "%s", dbg); glMark(dbg); return false;
 	}
-	if (!rcePatchJump(x + 0x6EF30ULL, sPte, 12, (void *)(uintptr_t)&rceGlPte, d, sizeof(d))) {
+	if (!rcePatchJump(x5at(x, 0x6EF30), sPte, 12, (void *)(uintptr_t)&rceGlPte, d, sizeof(d))) {
 		snprintf(dbg, dbgLen, "probe:FAIL getPTEValue %s", d);
 		snprintf(gGlProbeInfo, sizeof(gGlProbeInfo), "%s", dbg); glMark(dbg); return false;
 	}
-	if (!rcePatchJump(x + 0x3A95EULL, sUpdPte, 12, (void *)(uintptr_t)&rceGlUpdPte, d, sizeof(d))) {
+	if (!rcePatchJump(x5at(x, 0x3A95E), sUpdPte, 12, (void *)(uintptr_t)&rceGlUpdPte, d, sizeof(d))) {
 		snprintf(dbg, dbgLen, "probe:FAIL updateGPUPageTable %s", d);
 		snprintf(gGlProbeInfo, sizeof(gGlProbeInfo), "%s", dbg); glMark(dbg); return false;
 	}
-	if (!rcePatchJump(x + 0x56868ULL, sMap, 12, (void *)(uintptr_t)&rceGlDmaUpd, d, sizeof(d))) {
+	if (!rcePatchJump(x5at(x, 0x56868), sMap, 12, (void *)(uintptr_t)&rceGlDmaUpd, d, sizeof(d))) {
 		snprintf(dbg, dbgLen, "probe:FAIL dmaPTE %s", d);
 		snprintf(gGlProbeInfo, sizeof(gGlProbeInfo), "%s", dbg); glMark(dbg); return false;
 	}
-	if (!rcePatchJump(x + 0x38BC7ULL, sMap, 12, (void *)(uintptr_t)&rceGlRemap, d, sizeof(d))) {
+	if (!rcePatchJump(x5at(x, 0x38BC7), sMap, 12, (void *)(uintptr_t)&rceGlRemap, d, sizeof(d))) {
 		snprintf(dbg, dbgLen, "probe:FAIL remapMappings %s", d);
 		snprintf(gGlProbeInfo, sizeof(gGlProbeInfo), "%s", dbg); glMark(dbg); return false;
 	}
-	if (!rcePatchJump(x + 0x3A6F6ULL, sMap, 12, (void *)(uintptr_t)&rceGlCommit, d, sizeof(d))) {
+	if (!rcePatchJump(x5at(x, 0x3A6F6), sMap, 12, (void *)(uintptr_t)&rceGlCommit, d, sizeof(d))) {
 		snprintf(dbg, dbgLen, "probe:FAIL commitIntoGPUPageTable %s", d);
 		snprintf(gGlProbeInfo, sizeof(gGlProbeInfo), "%s", dbg); glMark(dbg); return false;
 	}
@@ -8683,13 +7804,13 @@ static bool patchGlProbe(uint64_t collectionBase, char *dbg, size_t dbgLen)
 	// sin panic ni NVRAM. A los 60 s el start ya paso y el agent
 	// todavia no corrio gltest2 (~90-100 s), asi que el log MM sigue sirviendo para el run de GL.
 	if (gMapMemProbe) {
-		gGlMapMemTarget = x + 0x4B7ABULL;
+		gGlMapMemTarget = x5at(x, 0x4B7AB);
 		gGlMapMemPending = 1;
 	} else {
 		gGlMapMemPending = 0;
 	}
 	if (gVmidProbe) {
-		if (!rcePatchJump(x + 0x55F18ULL, sMap, 12, (void *)(uintptr_t)&rceGlVmid, d, sizeof(d))) {
+		if (!rcePatchJump(x5at(x, 0x55F18), sMap, 12, (void *)(uintptr_t)&rceGlVmid, d, sizeof(d))) {
 			snprintf(dbg, dbgLen, "probe:FAIL assignVMID %s", d);
 			snprintf(gGlProbeInfo, sizeof(gGlProbeInfo), "%s", dbg); glMark(dbg); return false;
 		}
@@ -8700,7 +7821,7 @@ static bool patchGlProbe(uint64_t collectionBase, char *dbg, size_t dbgLen)
 			0x55, 0x48, 0x89, 0xE5, 0x89, 0xF0, 0x8B, 0x84, 0x87, 0x18, 0x01, 0x00
 		};
 		char dg[96];
-		if (rcePatchJump(x + 0x55FE4ULL, sVmidGet, 12, (void *)(uintptr_t)&rceGlVmidGet, dg, sizeof(dg))) {
+		if (rcePatchJump(x5at(x, 0x55FE4), sVmidGet, 12, (void *)(uintptr_t)&rceGlVmidGet, dg, sizeof(dg))) {
 			accMark("vmg:ok");
 			glMark("vmid:get:ok");
 		} else {
@@ -8720,8 +7841,8 @@ static bool patchGlProbe(uint64_t collectionBase, char *dbg, size_t dbgLen)
 			0x55, 0x48, 0x89, 0xE5, 0x53, 0x50, 0x48, 0x89, 0xFB, 0xF6, 0x47, 0x10
 		};
 		char dp[96];
-		gMpPrepCont = x + 0x3A62FULL;       // el `jne 0x3A658` (limite de instruccion)
-		if (rcePatchJump(x + 0x3A622ULL, sPrep, 12, (void *)(uintptr_t)&rceMpPrep, dp, sizeof(dp))) {
+		gMpPrepCont = x5at(x, 0x3A62F);       // el `jne 0x3A658` (limite de instruccion)
+		if (rcePatchJump(x5at(x, 0x3A622), sPrep, 12, (void *)(uintptr_t)&rceMpPrep, dp, sizeof(dp))) {
 			gMdInstalled = 1;
 			snprintf(gMdInstallDbg, sizeof(gMdInstallDbg), "%s", "ok");
 			gMdNeedBanner = 1;
@@ -8749,8 +7870,8 @@ static bool patchGlProbe(uint64_t collectionBase, char *dbg, size_t dbgLen)
 			0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54
 		};
 		char dr[96];
-		gMdRsCont = x + 0x3FF82ULL;        // push rbx (limite de instruccion)
-		if (rcePatchJump(x + 0x3FF76ULL, sRs, 12, (void *)(uintptr_t)&rceMdRs, dr, sizeof(dr))) {
+		gMdRsCont = x5at(x, 0x3FF82);        // push rbx (limite de instruccion)
+		if (rcePatchJump(x5at(x, 0x3FF76), sRs, 12, (void *)(uintptr_t)&rceMdRs, dr, sizeof(dr))) {
 			gMdRsInstalled = 1;
 			snprintf(gMdRsDbg, sizeof(gMdRsDbg), "%s", "ok");
 			glMark("mapdirty:ok rs on=1");
@@ -8937,17 +8058,17 @@ extern "C" uint64_t rceEngStart(void *hw)
 
 static bool patchEngineDiag(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
-	uint64_t x = collectionBase + kX5000Vmaddr;
+	uint64_t x = gX5000Base;
 	static const uint8_t sAlloc[15] = { 0x55,0x48,0x89,0xE5,0x41,0x56,0x53,0x48,0x89,0xFB,0xBF,0x40,0x03,0x00,0x00 };
 	static const uint8_t sPhase[13] = { 0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x53,0x50,0x48,0x89,0xFB };
-	gEngAllocCont = x + 0x6f87fULL;
-	gEngInitCont  = x + 0x72f1dULL;
-	gEngPwrCont   = x + 0x73065ULL;
-	gEngStartCont = x + 0x73181ULL;
-	if (!rcePatchJump(x + 0x6f870ULL, sAlloc, sizeof(sAlloc), (void *)(uintptr_t)&rceEngAlloc, dbg, dbgLen)) return false;
-	if (!rcePatchJump(x + 0x72f10ULL, sPhase, sizeof(sPhase), (void *)(uintptr_t)&rceEngInit, dbg, dbgLen)) return false;
-	if (!rcePatchJump(x + 0x73058ULL, sPhase, sizeof(sPhase), (void *)(uintptr_t)&rceEngPwr, dbg, dbgLen)) return false;
-	if (!rcePatchJump(x + 0x73174ULL, sPhase, sizeof(sPhase), (void *)(uintptr_t)&rceEngStart, dbg, dbgLen)) return false;
+	gEngAllocCont = x5at(x, 0x6f87f);
+	gEngInitCont  = x5at(x, 0x72f1d);
+	gEngPwrCont   = x5at(x, 0x73065);
+	gEngStartCont = x5at(x, 0x73181);
+	if (!rcePatchJump(x5at(x, 0x6f870), sAlloc, sizeof(sAlloc), (void *)(uintptr_t)&rceEngAlloc, dbg, dbgLen)) return false;
+	if (!rcePatchJump(x5at(x, 0x72f10), sPhase, sizeof(sPhase), (void *)(uintptr_t)&rceEngInit, dbg, dbgLen)) return false;
+	if (!rcePatchJump(x5at(x, 0x73058), sPhase, sizeof(sPhase), (void *)(uintptr_t)&rceEngPwr, dbg, dbgLen)) return false;
+	if (!rcePatchJump(x5at(x, 0x73174), sPhase, sizeof(sPhase), (void *)(uintptr_t)&rceEngStart, dbg, dbgLen)) return false;
 	return true;
 }
 
@@ -8975,12 +8096,12 @@ static void verifyPatchesSurvived(void)
 	if (!gHwBase) { putNvramRaw("renoirlab-relost", "nobase"); return; }
 	// (1) tabla de firmware de HWLibs: entrada 0 = {device 0x1636, type 3}
 	if (!(mask & 1)) noap |= 1;
-	else if (*(const volatile uint64_t *)(uintptr_t)(gHwBase + kHwLibsVmaddr + kHwLibsTableOff) != kHwLibsEntry0)
+	else if (*(const volatile uint64_t *)(uintptr_t)(gHwLibsBase + kHwLibsTableOff) != kHwLibsEntry0)
 		lost |= 1;
 	// (2) hook de readAtomBios del framebuffer: 12 bytes 48 B8 <stub> FF E0
 	{
 		const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)
-			(gHwBase + kFbCollectionVmaddr + kFbReadAtomBiosOffset);
+			(gFbBase + kFbReadAtomBiosOffset);
 		uint64_t tgt = 0;
 		for (unsigned i = 0; i < 8; i++) tgt |= (uint64_t)p[2 + i] << (8 * i);
 		bool ok = (p[0] == 0x48 && p[1] == 0xB8 && p[10] == 0xFF && p[11] == 0xE0) &&
@@ -8990,7 +8111,7 @@ static void verifyPatchesSurvived(void)
 	// (3) config de memoria del framebuffer: salto a rcePopulateMemoryConfig (fb+0x3BF12)
 	{
 		const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)
-			(gHwBase + kFbCollectionVmaddr + 0x3BF12ULL);
+			(gFbBase + 0x3BF12ULL);
 		uint64_t tgt = 0;
 		for (unsigned i = 0; i < 8; i++) tgt |= (uint64_t)p[2 + i] << (8 * i);
 		bool ok = (p[0] == 0x48 && p[1] == 0xB8 && p[10] == 0xFF && p[11] == 0xE0) &&
@@ -9000,7 +8121,7 @@ static void verifyPatchesSurvived(void)
 	// (4) primera rama de initializeAtomDataTable: 6 NOPs (fb+0x55271)
 	{
 		const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)
-			(gHwBase + kFbCollectionVmaddr + 0x55271ULL);
+			(gFbBase + 0x55271ULL);
 		bool nop = true;
 		for (unsigned i = 0; i < 6; i++) if (p[i] != 0x90) nop = false;
 		if (!(mask & 8)) noap |= 8; else if (!nop) lost |= 8;
@@ -9048,7 +8169,6 @@ static void hdmiAudioEnable(uint64_t collectionBase, bool waitAttach);
 // ---------------------------------------------------------------------------------------------
 static bool gNoHdmiAudio;                       // -rceNoHdmiAudio
 static bool gNoDispReg;                         // -rceNoDispReg (el mark dispfix: de hwLibsPatchThread va antes de gNoDispFix)
-static const uint64_t kHdaVmaddr = 0x13cae000ULL;
 static const uint64_t kHdaRowOff = 0x5e1d8ULL;
 static const uint8_t kHdaRowStock[0x2c] = { 0x02,0x10,0x38,0xab,0x01,0x00,0x00,0x00,0x01,0x01,0x00,0x00,0x01,0x00,0x01,0x00,0x28,0x00,0x28,0x00,0x28,0x00,0x28,0x00,0x00,0x00,0x00,0x00,0x09,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x30,0x00,0x00,0x00,0x30,0x00,0x00 };
 static const char kHdaPersonaXML[] = R"RCEXML(<?xml version="1.0" encoding="UTF-8"?>
@@ -9168,7 +8288,7 @@ static void hdmiAudioEnable(uint64_t collectionBase, bool waitAttach)
 	// (a) tabla de probe
 	bool tblOk = false;
 	{
-		uint64_t base = collectionBase + kHdaVmaddr;
+		uint64_t base = gHdaBase;
 		const volatile uint8_t *row = (const volatile uint8_t *)(uintptr_t)(base + kHdaRowOff);
 		if (base < 0xFFFFFF7E00000000ULL || base >= 0xFFFFFF8100000000ULL ||
 		    *(const volatile uint32_t *)(uintptr_t)base != 0xFEEDFACF) {
@@ -9239,7 +8359,6 @@ static void hdmiAudioDiag(void)
 	static const uint32_t regs[5] = { 0x5D40, 0x16b, 0x16c, 0x16d, 0x56A6 };
 	char rv[5][12];
 	volatile uint32_t *r = gBar5;
-	if (r && gSleeping) repSite(RP_S_HDMI);
 	bool rd = r && !gSleeping;
 	for (unsigned i = 0; i < 5; i++) {
 		if (rd && gBar5Len > regs[i] && !gSleeping) snprintf(rv[i], sizeof(rv[i]), "%x", (unsigned)r[regs[i]]);
@@ -9278,7 +8397,7 @@ static void swz0Install(uint64_t x5Base)
 {
 	static const uint8_t stock[10] = { 0x48, 0xB8, 0x0A, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 };
 	static const uint8_t repl[10]  = { 0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 };
-	uint64_t t = x5Base + kSwz0Off;
+	uint64_t t = x5Base + x5(kSwz0Off);
 	const volatile uint8_t *p = (const volatile uint8_t *)(uintptr_t)t;
 	gSwz0Dbg[0] = 0;
 	for (unsigned i = 0; i < 10; i++) {
@@ -9321,31 +8440,44 @@ static const char *swz0Text(void)
 	}
 }
 
+// Ficha 0069: tiempos y estado de la comprobacion previa (los publica p69Thread a los ~60 s, en renoirlab-0069).
+// Todo en ms de uptime; -1 / 0 = no ocurrio. p69Check esta mas abajo, junto al codigo de la sonda 0067 que reutiliza.
+static volatile int64_t gP69T0 = -1, gP69T1 = -1, gP69T2 = -1, gP69TLock = -1, gP69TKeys = -1, gP69TUnlock = -1;
+static volatile int64_t gP69Probe[8];     // uptime (ms) de las primeras 8 llamadas a probe() sobre la GPU (0 = vacio)
+static volatile SInt32  gP69ProbeN;
+static char             gP69Why[96] = "pendiente";
+static char             gP69Uu[6] = "-----";   // por kext: 1 = UUID igual, 0 = distinto, e = error de lectura, - = no leido
+static uint8_t          gP69Got[5][4];         // 4 primeros bytes del UUID leido de cada kext
+static volatile int     gP69Ok;
+static int64_t p67Ms(void);
+static bool p69Check(int64_t start, IOService **outNode, uint64_t *outBase, char *why, size_t whyLen);
+extern "C" IORWLock *gIOCatalogLock;     // xnu iokit/Kernel/IOCatalogue.cpp:77,196-197
+
 static void hwLibsPatchThread(void *, wait_result_t)
 {
 	uint64_t collectionBase = 0;
-	const char *which = nullptr;
-	char dbg[192];
+	const char *which = "indice-0069";
+	char why[96];
 	int iters = 0;
-	for (iters = 0; iters < 4000 && !collectionBase; iters++) {
-		if (!scanSummariesForCollection(&collectionBase, &which, dbg, sizeof(dbg)))
-			IOSleep(5);
-	}
-	if (!collectionBase) {
+	IOService *node = nullptr;
+	// Ficha 0069: sustituye la espera por summaries. p69Check devuelve true CON gIOCatalogLock tomado en lectura
+	// (se suelta mas abajo, una sola vez, tras escribir la tabla de HWLibs y publicar las llaves); si devuelve false
+	// ya lo soltó (o nunca lo tomo) y no se ha publicado ni parcheado nada.
+	gP69T0 = p67Ms();
+	if (!p69Check(gP69T0, &node, &collectionBase, why, sizeof(why))) {
+		snprintf(gP69Why, sizeof(gP69Why), "%s", why);
 		gPatchThreadExit = true;
-		snprintf(gPatchInfo, sizeof(gPatchInfo), "patch=nobase iters=%d %s", iters, dbg);
+		snprintf(gPatchInfo, sizeof(gPatchInfo), "patch=nocheck %s", why);
+		char fm[128];
+		snprintf(fm, sizeof(fm), "check0069:FAIL %s", why);
+		accMark(fm);
 		return;
 	}
 	// v65: la base se publica ANTES de la suite (no al final) para que la compuerta de probe() pueda
 	// esperar a que termine; si se publicara despues, no serviria de nada.
 	const int baseIters = iters;
 	gCollBase = collectionBase;
-	snprintf(gBaseSrc, sizeof(gBaseSrc), "%s", which ? which : "?");
-	{
-		char bm[128];
-		snprintf(bm, sizeof(bm), "base:%s it=%d", gBaseSrc, baseIters);
-		accMark(bm);
-	}
+	snprintf(gBaseSrc, sizeof(gBaseSrc), "%s", which);
 	// v18 (pantalla verde): la tabla de firmware de HWLibs TIENE que estar reescrita antes de que
 	// AMDRadeonX5000HWLibs haga el lookup del device 0x1636. Ese kext vive en la System KC
 	// (SystemKernelExtensions.kc; su __PRELINK_INFO lleva _BootKCID y no _PageableKCID, o sea
@@ -9357,7 +8489,7 @@ static void hwLibsPatchThread(void *, wait_result_t)
 	// Por eso este parche va PRIMERO, sin NVRAM/sync de por medio.
 	char hwInfo[96];
 	{
-		uint64_t base = collectionBase + kHwLibsVmaddr;
+		uint64_t base = gHwLibsBase;
 		if (base < 0xFFFFFF7E00000000ULL || base >= 0xFFFFFF8100000000ULL ||
 		    *(const volatile uint32_t *)(uintptr_t)base != 0xFEEDFACF) {
 			snprintf(hwInfo, sizeof(hwInfo), "hwlibs=badsig(0x%llx)", (unsigned long long)base);
@@ -9381,6 +8513,28 @@ static void hwLibsPatchThread(void *, wait_result_t)
 		snprintf(hm, sizeof(hm), "hwlibs-early:%s", hwInfo);
 		accMark(hm);
 	}
+	// Ficha 0069: tabla escrita; ahora SI se abre la puerta. Si la tabla no quedo con nuestra entrada no se publica
+	// nada (HWLibs la leeria sin corregir: pantalla verde): se suelta el bloqueo, una sola vez, y se sale.
+	if (*(const volatile uint64_t *)(uintptr_t)(gHwLibsBase + kHwLibsTableOff) != kHwLibsEntry0) {
+		gPatchThreadExit = true;
+		gP69TUnlock = p67Ms();
+		IORWLockUnlock(gIOCatalogLock);
+		snprintf(gP69Why, sizeof(gP69Why), "tabla-hwlibs-no-escrita");
+		snprintf(gPatchInfo, sizeof(gPatchInfo), "patch=nocheck %s", gP69Why);
+		accMark("check0069:FAIL tabla-hwlibs-no-escrita");
+		return;
+	}
+	if (!gPropsOff) injectProps(node);   // las tres Load..., model, ATY,...; RenoirEnableListo la ULTIMA (props.inc)
+	gP69TKeys = p67Ms();
+	IORWLockUnlock(gIOCatalogLock);       // unica salida con exito; el bloqueo ya no se toca
+	gP69TUnlock = p67Ms();
+	gP69Ok = 1;
+	snprintf(gP69Why, sizeof(gP69Why), "ok");
+	{
+		char bm[128];
+		snprintf(bm, sizeof(bm), "base:%s it=%d", gBaseSrc, baseIters);
+		accMark(bm);
+	}
 	putNvram("renoirlab-patch", "base-found");
 	// v65 (carrera): este sync quedaba entre el parche de HWLibs y los del framebuffer.  Con -rceQuiet
 	// (default) putNvram no escribe nada, asi que el sync solo gastaba tiempo en el tramo critico; se
@@ -9399,18 +8553,6 @@ static void hwLibsPatchThread(void *, wait_result_t)
 	bool ppOk = patchPowerPlayPowerUp(collectionBase, ppDbg, sizeof(ppDbg));
 	char pgDbg[96];
 	bool pgOk = patchFramebufferPowerUpGuard(collectionBase, pgDbg, sizeof(pgDbg));
-	if (gH6On) {   // ficha 0031: sonda H6 pasiva, antes de que el framebuffer valide
-		bool h6Ok = h6Install(collectionBase);
-		char m[64]; snprintf(m, sizeof(m), "h6:%s%u%s", h6Ok ? "ok" : "FAIL patch", h6Ok ? 0u : (unsigned)gH6Why,
-		                     gH6RestoreFail ? " restore=FAIL" : "");
-		accMark(m);
-	}
-	{
-		char dbDbg[128];
-		bool dbOk = tareaSalidas(collectionBase, dbDbg, sizeof(dbDbg));
-		char m[160]; snprintf(m, sizeof(m), "salidas:%s%s", dbOk ? "ok " : "FAIL ", dbDbg);
-		accMark(m);
-	}
 	// v66: con los parches que el start del framebuffer necesita ya puestos (~8,75 s), se engancha el
 	// audio ANTES de que el framebuffer arranque (~9,8 s): es el unico momento en que AppleGFXHDA
 	// recibe el mensaje de pantalla y crea AppleGFXHDAEngineOutputDP.  No se espera al hijo y no se
@@ -9419,14 +8561,8 @@ static void hwLibsPatchThread(void *, wait_result_t)
 		hdmiAudioEnable(collectionBase, false);
 		accMark("aud-early");
 	}
-	{
-		char dcDbg[128];
-		gX5Base = collectionBase + kX5000Vmaddr;
-		gX5kImg = (void *)(uintptr_t)gX5Base;
-		bool dcOk = tareaMotorPantalla(collectionBase, dcDbg, sizeof(dcDbg));
-		char m[160]; snprintf(m, sizeof(m), "pantalla:%s%s", dcOk ? "ok " : "FAIL ", dcDbg);
-		accMark(m);
-	}
+	gX5Base = gX5000Base;
+	gX5kImg = (void *)(uintptr_t)gX5Base;
 	if (gSwz0On) {   // ficha 0034: swizzle 0 en initIOSurfacePlane (mismo momento que los parches TEXT de X5000)
 		swz0Install(gX5Base);
 		char m[96]; snprintf(m, sizeof(m), "swz:%s", swz0Text());
@@ -9437,17 +8573,14 @@ static void hwLibsPatchThread(void *, wait_result_t)
 		p2Dbg[0] = 0;
 		// Ficha 0027: con Flip Option 1 (ON por defecto) aqui solo se instala el hook P2; la cadena
 		// (i)-(iv) de la 0026 corre en la primera llamada de rceP2 (X5000/X6000FB ya cargados).
-		{
-			bool p2Ok = patchP2Hook(collectionBase, p2Dbg, sizeof(p2Dbg));
-			if (!gPantOn && !gFlipOpt1) {
-				// P2 apagado con -rceNoFlipOpt1 y sin -rcePantalla
-			} else if (p2Ok) {
-				accMark("p2hook:ok");
-			} else {
-				snprintf(gP2FailMsg, sizeof(gP2FailMsg), "%s", p2Dbg);
-				char m[220]; snprintf(m, sizeof(m), "pantalla:FAIL p2 %s", p2Dbg);
-				accMark(m);
-			}
+		bool p2Ok = patchP2Hook(collectionBase, p2Dbg, sizeof(p2Dbg));
+		if (!gFlipOpt1) {
+			// P2 apagado con -rceNoFlipOpt1
+		} else if (p2Ok) {
+			accMark("p2hook:ok");
+		} else {
+			char m[220]; snprintf(m, sizeof(m), "p2hook:FAIL %s", p2Dbg);
+			accMark(m);
 		}
 	}
 	{
@@ -9514,18 +8647,6 @@ static void hwLibsPatchThread(void *, wait_result_t)
 		char m[160]; snprintf(m, sizeof(m), "accelprobe:%s%s", epOk ? "ok " : "FAIL ", epDbg);
 		accMark(m);
 	}
-	char x5bDbg[128];
-	bool x5bOk = tareaAcelerador(collectionBase, x5bDbg, sizeof(x5bDbg));
-	{
-		char m[180]; snprintf(m, sizeof(m), "acelerador:%s%s", x5bOk ? "ok " : "FAIL ", x5bDbg);
-		accMark(m);
-	}
-	char x6bDbg[128];
-	bool x6bOk = tareaFramebuffer(collectionBase, x6bDbg, sizeof(x6bDbg));
-	{
-		char m[180]; snprintf(m, sizeof(m), "framebuffer:%s%s", x6bOk ? "ok " : "FAIL ", x6bDbg);
-		accMark(m);
-	}
 	startAccFlusher();
 	char smuDbg[96];
 	bool smuOk = patchSmuUnsupported(collectionBase, smuDbg, sizeof(smuDbg));
@@ -9564,7 +8685,6 @@ static void hwLibsPatchThread(void *, wait_result_t)
 		char m[120]; snprintf(m, sizeof(m), "sdmarst:%s%s", srOk ? "ok " : "FAIL ", srDbg);
 		accMark(m);
 	}
-	if (gProbe49) patch49Install(collectionBase);   // ficha 0049
 	{
 		char vfDbg[96];
 		bool vfOk = patchVramFix(collectionBase, vfDbg, sizeof(vfDbg));
@@ -9619,9 +8739,9 @@ static void hwLibsPatchThread(void *, wait_result_t)
 		accMark(m);
 	}
 	{
-		char mcDbg[96];
-		bool mcOk = patchMecProbe(collectionBase, mcDbg, sizeof(mcDbg));
-		char m[120]; snprintf(m, sizeof(m), "mecprobe:%s", mcOk ? "ok" : mcDbg);
+		char mecDbg[96];
+		bool mecOk = patchMecProbe(collectionBase, mecDbg, sizeof(mecDbg));
+		char m[120]; snprintf(m, sizeof(m), "mecprobe:%s", mecOk ? "ok" : mecDbg);
 		accMark(m);
 	}
 	{
@@ -9688,7 +8808,7 @@ static void hwLibsPatchThread(void *, wait_result_t)
 	// 2) HWLibs: v18 ya reescribio la tabla de firmware al principio (antes de esta suite, para
 	// ganarle la carrera al probe de HWLibs). Aca solo se re-verifica y se reporta.
 	{
-		uint64_t hb = collectionBase + kHwLibsVmaddr;
+		uint64_t hb = gHwLibsBase;
 		if (hb >= 0xFFFFFF7E00000000ULL && hb < 0xFFFFFF8100000000ULL &&
 		    *(const volatile uint32_t *)(uintptr_t)hb == 0xFEEDFACF) {
 			uint64_t va = hb + kHwLibsTableOff;
@@ -9708,9 +8828,8 @@ static void hwLibsPatchThread(void *, wait_result_t)
 	}
 	// v65: la tabla de HWLibs cuenta como aplicada si, tras la relectura de arriba, ya tiene nuestra
 	// entrada (asi la relectura post-carga no la denuncia como "perdida" cuando nunca se pudo escribir).
-	if (*(const volatile uint64_t *)(uintptr_t)(collectionBase + kHwLibsVmaddr + kHwLibsTableOff) == kHwLibsEntry0)
+	if (*(const volatile uint64_t *)(uintptr_t)(gHwLibsBase + kHwLibsTableOff) == kHwLibsEntry0)
 		gPatchMask |= 1;
-	if (gProbe49) patch49InstallAcc();   // ficha 0050: E5-E7, antes de liberar el acelerador
 	gAccPatchesDone = true;
 	accMark("patches-done");
 	// v67: la carrera en UNA sola clave (antes habia una para la base y la compuerta no se podia leer):
@@ -9731,12 +8850,12 @@ static void hwLibsPatchThread(void *, wait_result_t)
 	}
 
 	snprintf(gPatchInfo, sizeof(gPatchInfo),
-	         "patch iters=%d ref=%s base=0x%llx t=%us %s memcfg=%s %s pp=%s fbg=%s asic=%s accp=%s x5b=%s x6b=%s hwlibs=%s",
+	         "patch iters=%d ref=%s base=0x%llx t=%us %s memcfg=%s %s pp=%s fbg=%s asic=%s accp=%s hwlibs=%s",
 	         iters, which, (unsigned long long)collectionBase, (unsigned)uptimeSeconds(),
 	         fbOk ? "fb=ok" : fbDbg, mcOk ? "ok" : mcDbg,
 	         atomOk ? atomDbg : atomDbg, ppOk ? "ok" : ppDbg,
 	         pgOk ? "ok" : pgDbg, asicOk ? "ok" : asicDbg,
-	         accpOk ? "ok" : accpDbg, x5bOk ? "ok" : x5bDbg, x6bOk ? "ok" : x6bDbg, hwInfo);
+	         accpOk ? "ok" : accpDbg, hwInfo);
 	putNvram("renoirlab-patch", gPatchInfo);
 	accMark("patch-info-written");
 	IOSleep(1500);
@@ -9818,7 +8937,7 @@ static uint64_t  gFbImg;              // runtime base of the X6000 framebuffer i
 static volatile int      gDispPatched;
 static volatile int      gDispBusy;
 static volatile uint32_t gDispHits, gDispRegOk, gDispRegErr, gDispState;
-static volatile uint32_t gDalCount = 0xFFFFFFFFu, gDalFbIdx = 0xFFFFFFFFu;
+static volatile uint32_t gDalCount = 0xFFFFFFFFu;
 static volatile uint64_t gDalObj, gDalFbObj;
 static volatile uint64_t gFbObjV;      // the AMDRadeonX6000_AmdRadeonFramebuffer service (for fb+0x89B8 etc.)
 static volatile uint32_t gDispManual;
@@ -9855,7 +8974,7 @@ static volatile uint32_t gSwBlank, gSwUpdate, gSwActive;
 static volatile uint32_t gSwSeenBlank, gSwSeenUpdate;   // events observed (Apple's handler owns them)
 static volatile uint32_t gSwStaleBlank, gSwStaleUpdate; // events cleared by us because they were stuck
 static volatile uint64_t gDispLastReg, gDispLastState;
-static volatile uint32_t gDispPipe = 0xFFFFFFFFu, gDispFbIdx = 0xFFFFFFFFu;
+static volatile uint32_t gDispFbIdx = 0xFFFFFFFFu;
 static volatile uint64_t gDispEv[3];
 static volatile uint64_t gDispRefs[6];
 static volatile uint32_t gDispGs0 = 0xFFFFFFFFu, gDispGs1 = 0xFFFFFFFFu;
@@ -9874,40 +8993,6 @@ static inline uint32_t rceSetPipe(void *fb, uint32_t en)
 	uint32_t rc = ((RceFbStateFn)(uintptr_t)(gFbImg + 0xADC2ULL))(fb, en);
 	if (en && gBar5) dcnIrqSnapshot(gBar5);
 	return rc;
-}
-
-// Boot 12:36 (USB, dispfix) showed why Apple never installs the pipe handlers:
-// the DAL has no display path for this framebuffer, so registerPipeInterrupts
-// gets pipe = 0xffffffff from getDisplayPathPipeIndex (DAL+0x6bc98) and hits the
-// silent `pipe > 5 -> return 0` at 0xB144. The three AmdInterruptEvent objects
-// for this framebuffer do exist: initializePipeInterrupts (0xAD0C) found them by
-// 4CC at fb+0x89b0 (VBlank "vblx"), fb+0x89e0 (VUpdate "vbl "), fb+0x89c8
-// (VSync "vsnc"). Register Apple's own handlers on those events and store the
-// returned references exactly where setPipeInterruptState expects them
-// (entry+0x10), bypassing the missing DAL display path.
-static unsigned rceManualRegOne(void *fb, uint32_t evOff, uint32_t handlerOff)
-{
-	uint8_t *p = (uint8_t *)fb;
-	void *event = *(void **)(p + evOff);
-	if (!event) return 0;
-	if (*(void **)(p + evOff + 0x10)) return 0;          // already registered
-	void **vt = *(void ***)event;
-	void *reg = vt[0x148 / 8];                           // registerInternalHandler(handler, target)
-	if (!reg) return 0;
-	void *ref = ((void *(*)(void *, void *, void *))reg)(event,
-	             (void *)(uintptr_t)(gFbImg + handlerOff), fb);
-	if (!ref) return 0;
-	*(void **)(p + evOff + 8) = event;                   // event slot (Apple also stores it at +8)
-	*(void **)(p + evOff + 0x10) = ref;                  // ref consumed by setPipeInterruptState
-	return 1;
-}
-
-static unsigned rceManualRegister(void *fb)
-{
-	unsigned n = 0;
-	n += rceManualRegOne(fb, 0x89b0, 0xB2E4);             // VBlank  -> HandleVerticalBlankInterrupt
-	n += rceManualRegOne(fb, 0x89e0, 0xB336);             // VUpdate -> HandleVerticalUpdateInterrupt
-	return n;
 }
 
 // Same chain registerPipeInterrupts uses: dalHelper->getDal(), then
@@ -10052,39 +9137,359 @@ static void rceDispPublish(void)
 	      (unsigned)(uint64_t)gDalObj, (unsigned)(uint64_t)gDalFbObj, gDalCount);
 }
 
-// ficha 0062: sonda de sólo lectura (-rce62)
-// Offsets: dcn_2_1_0_offset.h:7269,7351,7433,7515 (FMTn_FMT_BIT_DEPTH_CONTROL), 9689-11009 (DIGn_HDMI_CONTROL);
-// base DCN segmento 2 = 0x34C0 dwords: renoir_ip_offset.h:1369.  No escribe nada en la GPU.
-static bool gProbe62;
-static void p62Thread(void *, wait_result_t)
+// ficha 0067: sonda de sólo lectura (-rce67): índice de kexts de la colección (LC_FILESET_ENTRY).
+// Fuente: ficha 0067; xnu pexpert.h:473-503 (PE_get_kc_header, KCKindPageable = 2), OSKext.cpp:13796-13816
+// (pageablekc_uuid_valid se pone al final de la carga); mach-o: MH_FILESET = 12, LC_FILESET_ENTRY = 0x80000035,
+// LC_UUID = 0x1B, mach_header_64 = 32 bytes, fileset_entry_command {cmd, cmdsize, vmaddr(+8), fileoff(+16), entry_id lc_str(+24)}.
+// No escribe nada: sólo setProperty("renoirlab-0067") en el IGPU y accMark.
+extern "C" void *PE_get_kc_header(int type);
+extern "C" boolean_t pageablekc_uuid_valid;
+extern "C" char kernel_uuid_string[];
+static bool gProbe67;
+struct P67Kext {
+	const char *id;
+	uint64_t    vm;        // vmaddr leído del índice
+	bool        found;
+	int         uuidSt;    // 0 no leído, 1 ok, <0 error
+	uint8_t     uuid4[4];
+};
+static P67Kext gP67[5] = {
+	{ "com.apple.kext.AMDRadeonX5000",            0, false, 0, {0,0,0,0} },
+	{ "com.apple.kext.AMDRadeonX5000HWServices",  0, false, 0, {0,0,0,0} },
+	{ "com.apple.kext.AMDRadeonX5000HWLibs",      0, false, 0, {0,0,0,0} },
+	{ "com.apple.kext.AMDRadeonX6000Framebuffer", 0, false, 0, {0,0,0,0} },
+	{ "com.apple.driver.AppleGFXHDA",             0, false, 0, {0,0,0,0} },
+};
+static inline uint32_t p67r32(uint64_t a) { return *(volatile const uint32_t *)(uintptr_t)a; }
+static inline uint64_t p67r64(uint64_t a) { return *(volatile const uint64_t *)(uintptr_t)a; }
+static int64_t p67Ms(void)
 {
-	static const uint32_t regs[9] = { 0x1841, 0x189b, 0x18f5, 0x194f, 0x2071, 0x2171, 0x2271, 0x2371, 0x2471 };
-	uint32_t v[9];
-	IOSleep(60000);
-	for (unsigned i = 0; i < 9; i++) v[i] = 0xFFFFFFFFu;
-	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, findIgpu());
-	IOMemoryMap *map = pci ? pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5) : nullptr;
-	if (map) {
-		for (unsigned i = 0; i < 9; i++)
-			if (map->getLength() >= (0x34C0ULL + regs[i] + 1) * 4)
-				v[i] = ((volatile uint32_t *)(uintptr_t)map->getVirtualAddress())[0x34C0 + regs[i]];
-		map->release();
+	uint64_t t = 0, ns = 0;
+	clock_get_uptime(&t);
+	absolutetime_to_nanoseconds(t, &ns);
+	return (int64_t)(ns / 1000000ULL);
+}
+// Cabecera mach-o 64 acotada. Devuelve 0 si es válida (ncmds/sizeofcmds en *nc/*sc) o un código de error.
+static int p67Header(uint64_t h, uint32_t wantFt, uint32_t *ft, uint32_t *nc, uint32_t *sc)
+{
+	if (p67r32(h) != 0xFEEDFACFu) return 1;
+	*ft = p67r32(h + 12);
+	if (wantFt && *ft != wantFt) return 2;
+	*nc = p67r32(h + 16);
+	*sc = p67r32(h + 20);
+	if (*nc > 4096) return 3;
+	if (*sc > 0x10000u) return 4;
+	return 0;
+}
+// Ficha 0071: variante de p67Index que devuelve las posiciones de una lista de identificadores,
+// sin tocar gP67 (para p69Check y para no alterar la salida de la sonda 0067).
+static int p67IndexScan(uint64_t h, uint32_t *n, const char *const *ids, unsigned nids,
+                        uint64_t *vms, bool *found)
+{
+	uint32_t ft = 0, nc = 0, sc = 0;
+	int e = p67Header(h, 12, &ft, &nc, &sc);
+	if (e) return e;
+	uint32_t off = 0;
+	*n = 0;
+	for (uint32_t i = 0; i < nc; i++) {
+		if ((uint64_t)off + 8 > sc) return 6;
+		uint64_t c = h + 32 + off;
+		uint32_t cmd = p67r32(c), cs = p67r32(c + 4);
+		if (cs < 8 || (cs & 3)) return 5;
+		if ((uint64_t)off + cs > sc) return 6;
+		if (cmd == 0x80000035u) {
+			if (cs < 32) return 5;
+			(*n)++;
+			uint32_t so = p67r32(c + 24);
+			if (so < 32 || so >= cs) return 7;
+			uint32_t avail = cs - so;
+			for (unsigned k = 0; k < nids; k++) {
+				if (found[k]) continue;
+				uint32_t il = (uint32_t)strlen(ids[k]);
+				if (avail < il + 1) continue;
+				bool eq = true;
+				for (uint32_t j = 0; j <= il; j++)
+					if (*(volatile const uint8_t *)(uintptr_t)(c + so + j) != (uint8_t)ids[k][j]) { eq = false; break; }
+				if (eq) { vms[k] = p67r64(c + 8); found[k] = true; }
+			}
+		}
+		off += cs;
 	}
-	char m[160];
-	snprintf(m, sizeof(m), "fmt=%08X,%08X,%08X,%08X dig=%08X,%08X,%08X,%08X,%08X",
-	         v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
+	return 0;
+}
+// Recorre el indice de la coleccion y rellena gP67 con las posiciones de los 5 kexts.
+static int p67Index(uint64_t h, uint32_t *n)
+{
+	const char *ids[5];
+	for (unsigned k = 0; k < 5; k++) ids[k] = gP67[k].id;
+	uint64_t vms[5] = {0};
+	bool found[5] = {false};
+	int e = p67IndexScan(h, n, ids, 5, vms, found);
+	for (unsigned k = 0; k < 5; k++)
+		if (found[k]) { gP67[k].vm = vms[k]; gP67[k].found = true; }
+	return e;
+}
+// LC_UUID de la cabecera de un kext (sólo después de que gCollBase sea distinto de 0).
+static int p67Uuid(uint64_t h, uint8_t *out, unsigned nb)
+{
+	uint32_t ft = 0, nc = 0, sc = 0;
+	int e = p67Header(h, 0, &ft, &nc, &sc);
+	if (e) return -e;
+	uint32_t off = 0;
+	for (uint32_t i = 0; i < nc; i++) {
+		if ((uint64_t)off + 8 > sc) return -6;
+		uint64_t c = h + 32 + off;
+		uint32_t cmd = p67r32(c), cs = p67r32(c + 4);
+		if (cs < 8 || (cs & 3)) return -5;
+		if ((uint64_t)off + cs > sc) return -6;
+		if (cmd == 0x1B) {
+			if (cs < 24) return -5;
+			for (unsigned j = 0; j < nb && j < 16; j++) out[j] = *(volatile const uint8_t *)(uintptr_t)(c + 8 + j);
+			return 1;
+		}
+		off += cs;
+	}
+	return -8;
+}
+static void p67Thread(void *, wait_result_t)
+{
+	int64_t t1 = -1, t2 = -1, t3 = -1;
+	int mh = -1, ftv = -1, err = 0;
+	uint32_t n = 0;
+	uint64_t hdr = 0;
+	bool parsed = false, uuidDone = false;
+	// Ficha 0073: en 26.7.3 (fila con posiciones conocidas) se conserva la lectura por
+	// constante; en 26.7.4/26.7.5 (misma fila, sin posiciones conocidas) los UUID se leen
+	// del vmaddr que devuelve el indice y d/dx se publica como no disponible.
+	const int row = rceVersionRowForKernel(kernel_uuid_string);
+	const bool knownPos = (row >= 0 && kRceVersions[row].hasKnownPos);
+	const int64_t start = p67Ms();
+	while (p67Ms() - start < 30000 && !(parsed && uuidDone)) {
+		void *hp = PE_get_kc_header(2);
+		if (hp && t1 < 0) { t1 = p67Ms(); hdr = (uint64_t)(uintptr_t)hp; }
+		// La cabecera NO se desreferencia hasta que pageablekc_uuid_valid != 0.
+		if (t1 >= 0 && t2 < 0 && pageablekc_uuid_valid != 0) t2 = p67Ms();
+		if (t2 >= 0 && !parsed) {
+			parsed = true;
+			mh = (p67r32(hdr) == 0xFEEDFACFu) ? 1 : 0;
+			ftv = (int)p67r32(hdr + 12);
+			err = p67Index(hdr, &n);
+		}
+		uint64_t cb = gCollBase;
+		if (cb != 0 && t3 < 0) t3 = p67Ms();
+		if (cb != 0 && !uuidDone && (knownPos || parsed)) {
+			uuidDone = true;
+			for (unsigned k = 0; k < 5; k++) {
+				uint64_t a = knownPos ? cb + kRceVersions[row].pos[k]
+				                      : (gP67[k].found ? gP67[k].vm : 0);
+				gP67[k].uuidSt = a ? p67Uuid(a, gP67[k].uuid4, 4) : -1;
+			}
+		}
+		IOSleep(1);
+	}
+	// publicar a los ~60 s de uptime
+	for (unsigned w = 0; w < 1000 && uptimeSeconds() < 60; w++) IOSleep(100);
+	for (unsigned w = 0; w < 30 && !gIgpuNode; w++) IOSleep(1000);
+	char m[640];
+	int len = snprintf(m, sizeof(m), "t1=%lld t2=%lld t3=%lld mh=%d ft=%d n=%u err=%d eqcb=%d |",
+	                   (long long)t1, (long long)t2, (long long)t3, mh, ftv, n, err,
+	                   (hdr && gCollBase) ? (hdr == gCollBase ? 1 : 0) : -1);
+	static const char *const nm[5] = { "x5", "hs", "hl", "fb", "hda" };
+	for (unsigned k = 0; k < 5 && len > 0 && (size_t)len < sizeof(m); k++) {
+		const P67Kext &x = gP67[k];
+		char u[16];
+		if (x.uuidSt == 1) snprintf(u, sizeof(u), "%02x%02x%02x%02x", x.uuid4[0], x.uuid4[1], x.uuid4[2], x.uuid4[3]);
+		else snprintf(u, sizeof(u), "e%d", x.uuidSt);
+		if (x.found && knownPos)
+			len += snprintf(m + len, sizeof(m) - (size_t)len, " %s=%llx/d=%llx/dx=%llx/%s", nm[k],
+			                (unsigned long long)x.vm,
+			                (unsigned long long)(x.vm - (hdr + kRceVersions[row].pos[k])),
+			                (unsigned long long)(x.vm - kRceVersions[row].pos[k]), u);
+		else if (x.found)
+			len += snprintf(m + len, sizeof(m) - (size_t)len, " %s=%llx/d=na/dx=na/%s", nm[k],
+			                (unsigned long long)x.vm, u);
+		else
+			len += snprintf(m + len, sizeof(m) - (size_t)len, " %s=na/%s", nm[k], u);
+	}
 	if (gIgpuNode) {
 		OSString *s = OSString::withCString(m);
-		if (s) { gIgpuNode->setProperty("renoirlab-0062", s); s->release(); }
+		if (s) { gIgpuNode->setProperty("renoirlab-0067", s); s->release(); }
 	}
-	char l[176];
-	snprintf(l, sizeof(l), "p62:%s", m);
+	char l[680];
+	snprintf(l, sizeof(l), "p67:%s", m);
 	accMark(l);
 }
-static void startProbe62(void)
+static void startProbe67(void)
 {
 	thread_t th = nullptr;
-	if (kernel_thread_start(&p62Thread, nullptr, &th) == KERN_SUCCESS)
+	if (kernel_thread_start(&p67Thread, nullptr, &th) == KERN_SUCCESS)
+		thread_deallocate(th);
+}
+
+// ficha 0069: comprobacion previa a abrir la puerta. Fuente: ficha 0069; xnu iokit/Kernel/IOCatalogue.cpp:77,196-197 (gIOCatalogLock),
+// :441 (addDrivers toma el bloqueo en escritura), libkern/c++/OSKext.cpp:13681-13743 (las cabeceras de los kexts se mapean antes de
+// pageablekc_uuid_valid) y :13796-13816; lo ya medido en la ficha 0067.
+// UUID (LC_UUID, 16 bytes) de los cinco kexts de macOS 26.7.3 (25G342), en el orden de gP67[]: X5000, HWServices, HWLibs,
+// X6000Framebuffer, AppleGFXHDA. Origen: dwarfdump --uuid del KDK 26.7.3 / ficha 0067 (4 primeros bytes medidos en el USB).
+// Ficha 0071: orden de los 5 kexts de gP67[] y 5 refs extra del indice.
+static const char *const kP69IndexIds[10] = {
+	"com.apple.kext.AMDRadeonX5000",
+	"com.apple.kext.AMDRadeonX5000HWServices",
+	"com.apple.kext.AMDRadeonX5000HWLibs",
+	"com.apple.kext.AMDRadeonX6000Framebuffer",
+	"com.apple.driver.AppleGFXHDA",
+	"com.apple.kext.AMDSupport",
+	"com.apple.iokit.IOAcceleratorFamily2",
+	"com.apple.driver.AGPM",
+	"com.apple.iokit.IOGraphicsFamily",
+	"com.apple.iokit.IOAudioFamily",
+};
+// Devuelve true CON gIOCatalogLock tomado en lectura (lo suelta quien llama, una vez). Devuelve false habiendolo soltado
+// ya (o sin haberlo tomado). Con el bloqueo tomado: sin OSKext, sin gIOCatalogue, sin NVRAM, sin getMatchingServices/serviceMatching
+// (por eso el nodo se resuelve antes), sin accMark; solo lecturas de memoria, IOSleep(1) y snprintf.
+// Ficha 0071: fila = kernel (fijado en kern_start) + los 5 UUID enteros; en 26.7.3 exige ademas las
+// posiciones del indice = constantes actuales; en 26.7.4 usa los vm del indice tras rango/magic/UUID.
+static bool p69Check(int64_t start, IOService **outNode, uint64_t *outBase, char *why, size_t whyLen)
+{
+	// a) esperar la cabecera del KC pageable (tope 30 s de reloj desde el inicio del hilo)
+	void *hp;
+	while ((hp = PE_get_kc_header(2)) == nullptr) {
+		if (p67Ms() - start >= 30000) { snprintf(why, whyLen, "sin-cabecera-30s"); return false; }
+		IOSleep(1);
+	}
+	gP69T1 = p67Ms();
+	const uint64_t hdr = (uint64_t)(uintptr_t)hp;
+	// nodo de la GPU, ANTES de tomar el bloqueo (findIgpu usa getMatchingServices)
+	IOService *node = gIgpuNode;
+	if (!node) {
+		node = findIgpu();
+		if (node && !gIgpuNode) { node->retain(); gIgpuNode = node; }
+	}
+	if (!node) { snprintf(why, whyLen, "sin-nodo-gpu"); return false; }
+	if (!gIOCatalogLock) { snprintf(why, whyLen, "sin-gIOCatalogLock"); return false; }
+	// b) bloqueo del catalogo en lectura: el kernel lo necesita en escritura para anadir las personalidades nuevas
+	IORWLockRead(gIOCatalogLock);
+	const int64_t tl = p67Ms();
+	gP69TLock = tl;
+	bool bad = false;
+	do {
+		// c) esperar a pageablekc_uuid_valid, tope 1 s desde (b)
+		while (!pageablekc_uuid_valid && p67Ms() - tl < 1000) IOSleep(1);
+		if (!pageablekc_uuid_valid) { snprintf(why, whyLen, "sin-t2-1s"); bad = true; break; }
+		gP69T2 = p67Ms();
+		// d) indice de la coleccion: posiciones de los 5 kexts y de las refs extra
+		uint32_t n = 0;
+		uint64_t vm[10];
+		bool idxFound[10];
+		for (unsigned i = 0; i < 10; i++) { vm[i] = 0; idxFound[i] = false; }
+		int e = p67IndexScan(hdr, &n, kP69IndexIds, 10, vm, idxFound);
+		if (e) { snprintf(why, whyLen, "indice-err%d", e); bad = true; break; }
+		for (unsigned k = 0; k < 5; k++) {
+			if (!idxFound[k]) { snprintf(why, whyLen, "indice-falta-%u", k); bad = true; break; }
+		}
+		if (bad) break;
+		int krow = rceVersionRowForKernel(kernel_uuid_string);
+		if (krow < 0) { snprintf(why, whyLen, "version-kernel"); bad = true; break; }
+		if (kRceVersions[krow].hasKnownPos) {
+			for (unsigned k = 0; k < 5; k++)
+				if (vm[k] != hdr + kRceVersions[krow].pos[k]) {
+					snprintf(why, whyLen, "indice-pos-%u", k); bad = true; break;
+				}
+			if (bad) break;
+		}
+		for (unsigned k = 0; k < 5; k++) {
+			uint64_t a = vm[k];
+			if (a < 0xFFFFFF7E00000000ULL || a >= 0xFFFFFF8100000000ULL ||
+			    a + 0x1000ULL > 0xFFFFFF8100000000ULL ||
+			    *(const volatile uint32_t *)(uintptr_t)a != 0xFEEDFACFu) {
+				gP69Uu[k] = 'e';
+				snprintf(why, whyLen, "indice-magic-%u", k);
+				bad = true; break;
+			}
+		}
+		if (bad) break;
+		if (!collectionBaseLooksValidWith(hdr, vm[2], vm[3])) { snprintf(why, whyLen, "base-invalida"); bad = true; break; }
+		// LC_UUID completo de los cinco, comparado con la fila del kernel y con fila entera
+		static const char hex[] = "0123456789ABCDEF";
+		char ut[5][37];
+		for (unsigned k = 0; k < 5; k++) ut[k][0] = 0;
+		bool uuOk = true;
+		for (unsigned k = 0; k < 5; k++) {
+			uint64_t a = vm[k];
+			uint8_t u[16];
+			if (p67Uuid(a, u, 16) != 1) {
+				gP69Uu[k] = 'e';
+				if (uuOk) snprintf(why, whyLen, "uuid-lectura-%u", k);
+				uuOk = false;
+				continue;
+			}
+			for (unsigned j = 0; j < 4; j++) gP69Got[k][j] = u[j];
+			unsigned o = 0;
+			for (unsigned j = 0; j < 16; j++) {
+				if (j == 4 || j == 6 || j == 8 || j == 10) ut[k][o++] = '-';
+				ut[k][o++] = hex[u[j] >> 4];
+				ut[k][o++] = hex[u[j] & 15];
+			}
+			ut[k][o] = 0;
+			bool eq = (strcmp(ut[k], kRceVersions[krow].uuid[k]) == 0);
+			gP69Uu[k] = eq ? '1' : '0';
+			if (!eq) { if (uuOk) snprintf(why, whyLen, "uuid-distinto-%u", k); uuOk = false; }
+		}
+		if (!uuOk) { bad = true; break; }
+		const char *const uuPtr[5] = { ut[0], ut[1], ut[2], ut[3], ut[4] };
+		int row = rceFindCompleteRow(kernel_uuid_string, uuPtr);
+		if (row < 0) { snprintf(why, whyLen, "version-distinta"); bad = true; break; }
+		gRceVersionRow = row;
+		// fila entera validada: publicar las bases runtime para el resto del driver
+		gX5000Base = vm[0];
+		gHwSvcBase = vm[1];
+		gHwLibsBase = vm[2];
+		gFbBase = vm[3];
+		gHdaBase = vm[4];
+		gX5Base = vm[0];
+		gHwBase = hdr;
+		gRceCollBase = hdr;
+	} while (0);
+	if (bad) {
+		gP69TUnlock = p67Ms();
+		IORWLockUnlock(gIOCatalogLock);     // salida con fallo: unica liberacion de esta funcion
+		return false;
+	}
+	*outNode = node;
+	*outBase = hdr;
+	return true;
+}
+
+// ficha 0069: a los ~60 s publica los tiempos en el nodo de la GPU, haya salido bien o mal la comprobacion.
+static void p69Thread(void *, wait_result_t)
+{
+	for (unsigned w = 0; w < 1000 && uptimeSeconds() < 60; w++) IOSleep(100);
+	for (unsigned w = 0; w < 30 && !gIgpuNode; w++) IOSleep(1000);
+	IOService *node = gIgpuNode ? gIgpuNode : findIgpu();
+	char m[512];
+	int len = snprintf(m, sizeof(m), "ok=%d why=%s uu=%s t0=%lld t1=%lld lock=%lld t2=%lld keys=%lld unlock=%lld p=",
+	                   (int)gP69Ok, gP69Why, gP69Uu, (long long)gP69T0, (long long)gP69T1, (long long)gP69TLock,
+	                   (long long)gP69T2, (long long)gP69TKeys, (long long)gP69TUnlock);
+	for (unsigned i = 0; i < 8 && len > 0 && (size_t)len < sizeof(m); i++)
+		len += snprintf(m + len, sizeof(m) - (size_t)len, "%s%lld", i ? "," : "", (long long)gP69Probe[i]);
+	if (len > 0 && (size_t)len < sizeof(m)) len += snprintf(m + len, sizeof(m) - (size_t)len, " got=");
+	for (unsigned k = 0; k < 5 && len > 0 && (size_t)len < sizeof(m); k++)
+		len += snprintf(m + len, sizeof(m) - (size_t)len, "%s%02x%02x%02x%02x", k ? "," : "",
+		                gP69Got[k][0], gP69Got[k][1], gP69Got[k][2], gP69Got[k][3]);
+	if (len > 0 && (size_t)len < sizeof(m))   // ficha 0070
+		len += snprintf(m + len, sizeof(m) - (size_t)len, " esc=%u", (unsigned)__atomic_load_n(&gP70Esc, __ATOMIC_RELAXED));
+	if (node) {
+		OSString *s = OSString::withCString(m);
+		if (s) { node->setProperty("renoirlab-0069", s); s->release(); }
+	}
+	char l[560];
+	snprintf(l, sizeof(l), "p69:%s", m);
+	accMark(l);
+}
+static void startProbe69(void)
+{
+	thread_t th = nullptr;
+	if (kernel_thread_start(&p69Thread, nullptr, &th) == KERN_SUCCESS)
 		thread_deallocate(th);
 }
 
@@ -10110,7 +9515,7 @@ static const volatile uint32_t *ihRingMap(volatile uint32_t *r, uint32_t *n, uin
 	if (cntl == 0xffffffff || !base || base >= 0xf400000000ULL || size > 0x100000 || size < 64) return nullptr;
 	if (!gIhMm || base != gIhMbase || size != gIhMsize) {
 		if (gIhMm) { gIhMm->release(); gIhMd->release(); gIhMm = nullptr; gIhMd = nullptr; }
-		gIhMd = IOMemoryDescriptor::withAddressRange(base, size, kIODirectionIn | kIOMemoryMapperNone, nullptr);
+		gIhMd = IOMemoryDescriptor::withAddressRange(base, size, kIODirectionIn | (IOOptionBits)kIOMemoryMapperNone, nullptr);
 		gIhMm = gIhMd ? gIhMd->map() : nullptr;
 		if (!gIhMm) { if (gIhMd) { gIhMd->release(); gIhMd = nullptr; } return nullptr; }
 		gIhMbase = base; gIhMsize = size;
@@ -10164,7 +9569,6 @@ static void dispWakeStep(IOService *svc, uint64_t nowS, DispWakeSt *st)
 	uint64_t ms = mach_absolute_time() / 1000000ULL;
 	if (!(ctl & 1)) st->masterMs = 0; else if (!st->masterMs) st->masterMs = ms;
 	bool stable = st->masterMs && ms - st->masterMs >= 500;
-	if (stable && (gs & 0x1001u) != 0x1001u && gSleeping) repSite(RP_S_DSP1);
 	if (stable && (gs & 0x1001u) != 0x1001u && !gSleeping) {
 		if (st->fixN < 10 && nowS >= st->lastFixS + 3) {
 			st->lastFixS = nowS; st->fixN++; gDwFix++;
@@ -10191,8 +9595,6 @@ static void dispWakeStep(IOService *svc, uint64_t nowS, DispWakeSt *st)
 	// Flip (04.23): con b0/b12 encendidos, sin IV 23 en >= 3 s y pipe conocido, ciclo 0->1 de los handles
 	// pipe+0x390/+0x398 (AMDAccelDisplayPipe::enableTransactionInterrupt: fb->vt[0xae0](fb, h, 1)).
 	// Max 1 cada 3 s y 4 por despertar.
-	if (stable && (gs & 0x1001u) == 0x1001u && gAccelPipe && gSleeping && st->flipN < 4
-	    && nowS >= st->ivMarkS + 3 && nowS >= st->lastFlipS + 3) repSite(RP_S_DSP2);
 	if (stable && (gs & 0x1001u) == 0x1001u && gAccelPipe && !gSleeping && st->flipN < 4
 	    && nowS >= st->ivMarkS + 3 && nowS >= st->lastFlipS + 3) {
 		uint64_t pipe = gAccelPipe;
@@ -10271,7 +9673,6 @@ static void dispFixThread(void *, wait_result_t)
 		int rd = rounds;
 		if (!wk) rounds++;
 		IOSleep((wk && uptimeSeconds() - gWakeT < 10) ? 250 : 1000);   // v57b: reaccion mas rapida al despertar
-		if (wk && gSleeping) repSite(RP_S_FIX);
 		if (wk && gSleeping) continue;               // otra suspension: no tocar MMIO ni objetos
 		if (!wk && gQuiet && (rd % 5) != 0) continue;   // quiet: registry walk 1/5 s instead of 1/s
 		if (uptimeSeconds() < 6) continue;
@@ -10408,7 +9809,7 @@ static bool patchNotifyCounter(char *dbg, size_t dbgLen)
 static bool patchDispFix(uint64_t collectionBase, char *dbg, size_t dbgLen)
 {
 	if (gNoDispFix) { snprintf(dbg, dbgLen, "off"); return true; }
-	gFbImg = collectionBase + kFbCollectionVmaddr;
+	gFbImg = gFbBase;
 	gSetPipeCont = gFbImg + 0xADCEULL;
 	static const uint8_t stock[12] = {
 		0x55, 0x48, 0x89, 0xE5, 0x41, 0x56, 0x53, 0x89, 0xF0, 0x48, 0x89, 0xFB
@@ -10507,7 +9908,6 @@ static void swVblankThread(void *, wait_result_t)
 			lastReport = 0;
 		}
 		if (!dispWin(300)) { if (!wkOn) break; IOSleep(100); continue; }
-		if (wkOn && gSleeping) repSite(RP_S_VBL);
 		if (wkOn && gSleeping) { IOSleep(100); continue; }
 		IOSleep(2);
 		uint32_t active = 0;
@@ -10628,7 +10028,6 @@ extern "C" uint64_t gTxnHbCont;
 uint64_t gTxnHbCont;
 extern "C" void rceTxnHbStub(void);
 extern "C" void rceTxnHb(void *presenter, void *amtr);
-static void pantTxnHook(void);   // ficha 0020 (b): disparo C de P1 (no-op sin -rcePantalla)
 __asm__(
 	".text\n"
 	".globl _rceTxnHbStub\n"
@@ -10655,7 +10054,6 @@ extern "C" void rceTxnHb(void *presenter, void *amtr)
 	gTxnHbTs = hnow;
 	gTxnWaitPic = true;
 	__sync_add_and_fetch(&gTxnHb, 1);
-	pantTxnHook();   // ficha 0020 (b): copia estatica del primer flip a P1.C (sin locks/allocs/NVRAM)
 	// The FB setAttribute('amtr') path is the only caller of this function and passes
 	// &AMDAccelDisplayPipe::0x410, the _AMD_PIPE_TRANSACTION handed over by executeTransaction.
 	if (amtr) gAccelPipe = (uint64_t)((uintptr_t)amtr - 0x410ULL);
@@ -10710,11 +10108,11 @@ static bool patchTxnHook(char *dbg, size_t dbgLen)
 	char d2[64] = {0};
 	bool b = false;
 	if (a && gX5kImg) {
-		gTxnPicCont = (uint64_t)(uintptr_t)gX5kImg + 0xFD20ULL + 13;
+		gTxnPicCont = x5at((uint64_t)(uintptr_t)gX5kImg, 0xFD2DULL);
 		static const uint8_t pic[13] = {
 			0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x83, 0xEC, 0x28
 		};
-		b = rcePatchJump((uint64_t)(uintptr_t)gX5kImg + 0xFD20ULL, pic, sizeof(pic),
+		b = rcePatchJump(x5at((uint64_t)(uintptr_t)gX5kImg, 0xFD20ULL), pic, sizeof(pic),
 		                 (void *)(uintptr_t)&rceTxnPicStub, d2, sizeof(d2));
 	}
 	snprintf(dbg, dbgLen, "hb=%s pic=%s", a ? "ok" : d1, b ? "ok" : (a ? d2 : "skip"));
@@ -10798,7 +10196,6 @@ static void txnAssistThread(void *, wait_result_t)
 			// gAccelPipe se conserva: solo se aprende en 'amtr' (ya con flips) y el pipe vive lo que el acelerador
 			// volver a resolver el framebuffer (mismas validaciones que en boot), hasta ~10 s
 			fb = nullptr;
-			if (gSleeping) repSite(RP_S_TXN1);
 			for (int i = 0; i < 40 && !fb && !gSleeping; i++) {
 				OSDictionary *m = IOService::serviceMatching("AMDRadeonX6000_AmdRadeonFramebuffer");
 				if (!m) break;
@@ -10815,7 +10212,6 @@ static void txnAssistThread(void *, wait_result_t)
 			if (p) fbIdx = p[0x1E0];
 		}
 		if (!dispWin(300)) { if (!wkOn) break; IOSleep(100); continue; }
-		if (wkOn && gSleeping) repSite(RP_S_TXN2);
 		if (wkOn && (gSleeping || !p)) { IOSleep(100); continue; }
 		IOSleep(1);
 		uint64_t now = uptimeSeconds();
@@ -10864,8 +10260,11 @@ static void txnAssistThread(void *, wait_result_t)
 		//    set_display_mode_and_vram / setWindowServerActiveState -> initializeTransaction).
 		if (pipe && gX5kImg && gTxnPipe390 == 0 && now >= lastInit + 1 && gTxnInCalls - inBase < 8) {
 			lastInit = now;
-			int rc = ((int (*)(void *))((uintptr_t)gX5kImg + 0xFBD8ULL))((void *)(uintptr_t)pipe);
-			gTxnInRc = (uint32_t)rc;
+			uint64_t inOff = x5(0xFBD8ULL);
+			if (inOff) {
+				int rc = ((int (*)(void *))((uintptr_t)gX5kImg + inOff))((void *)(uintptr_t)pipe);
+				gTxnInRc = (uint32_t)rc;
+			}
 			gTxnInCalls++;
 		}
 		// Base-class state: pipe+0x2A4 is the "transaction in flight" flag that gates
@@ -11067,15 +10466,20 @@ IOService *RenoirEnable::probe(IOService *provider, SInt32 *score)
 	// after us because our IOProbeScore is the highest of the candidates.
 	if (!gLive || !isRenoir(provider)) return nullptr;
 
+	// Ficha 0069: uptime (ms) de las primeras 8 llamadas a probe() sobre la GPU.
+	{
+		SInt32 pi = OSIncrementAtomic((volatile SInt32 *)&gP69ProbeN);
+		if (pi >= 0 && pi < 8) gP69Probe[pi] = p67Ms();
+	}
 	if (!gIgpuNode) {
 		gIgpuNode = provider;
 		provider->retain();
 	}
-	if (!gInjected && !gPropsOff) injectProps(provider);
+	// Ficha 0069: las propiedades ya no se publican aqui; las publica hwLibsPatchThread tras la comprobacion.
 	if (!gVramForceMB) gVramForceMB = bootArgNum("-rceVramMB");
-	if (gVramForceMB) applyVramProps(provider, (uint64_t)gVramForceMB << 20);   // v50
+	// Ficha 0070: con -rceVramMB la publicacion la hace agpFixThread, tras la comprobacion.
 	if (!gStatusWritten) {
-		setStatus(provider, gPropsOff ? "props=off" : "props=injected");
+		setStatus(provider, gPropsOff ? "props=off" : "props=pending");
 		startReporter();
 	}
 	// v65: compuerta de la carrera de arranque.  xnu prueba TODOS los candidatos de un nub en una sola
@@ -11145,6 +10549,23 @@ static uint64_t uptimeSeconds(void)
 }
 
 
+// Ficha 0070: espera a que la comprobacion de la 0069 termine. Verdadero solo si salio bien (gP69Ok).
+// Falso: driver apagado o sin parches, comprobacion fallida, o 45 s de reloj. Sin bloqueos.
+static bool p69Paso(void)
+{
+	if (!gLive || gPatchOff) return false;
+	uint64_t t0 = 0, t1 = 0, ns = 0;
+	clock_get_uptime(&t0);
+	for (;;) {
+		if (gP69Ok) return true;            // antes que gPatchThreadExit
+		if (gPatchThreadExit) return false;
+		IOSleep(5);
+		clock_get_uptime(&t1);
+		absolutetime_to_nanoseconds(t1 - t0, &ns);
+		if (ns >= 45000000000ULL) return false;
+	}
+}
+
 static void rceTlSample(void);   // defined with the IRQ code below; the heartbeat is the only thread
                                 // guaranteed to run for the whole 300 s dump window
 static void heartbeatThread(void *, wait_result_t)
@@ -11162,7 +10583,7 @@ static void heartbeatThread(void *, wait_result_t)
 	for (int k = 0; k < 150; k++) {
 		IOSleep(2000);
 		if ((k & 3) == 0) rceTlSample();   // every 8 s: timeline sample + GPU stall detector
-		if (k < 30 && gBar5) tareaInterrupciones(gBar5);
+		if (k < 30 && gBar5 && gP69Ok) tareaInterrupciones(gBar5);
 		if (gQuiet) continue;              // no IOLog, no countServices, no putNvram, no syncNvram
 		IOLog(RCE_TAG "tick t=%llus last=[%s]\n", (unsigned long long)uptimeSeconds(),
 		      gAccLogLen ? gAccLog + (gAccLogLen > 160 ? gAccLogLen - 160 : 0) : "-");
@@ -11223,11 +10644,11 @@ static void dumpSdmaRegs(void)
 	size_t len = map->getLength(), o = 0;
 	static const uint32_t ranges[2][2] = { { 0x1260, 0x12a0 }, { 0x12e0, 0x1310 } };
 	for (unsigned k = 0; k < 2; k++) {
-		o += snprintf(gRegDump + o, sizeof(gRegDump) - o, "%s%x:", k ? " " : "", ranges[k][0]);
+		o += (size_t)snprintf(gRegDump + o, sizeof(gRegDump) - o, "%s%x:", k ? " " : "", ranges[k][0]);
 		for (uint32_t i = ranges[k][0]; i < ranges[k][1] && o < sizeof(gRegDump) - 10; i++) {
 			if ((size_t)i * 4 + 4 > len) break;
 			uint32_t v = r[i];
-			o += snprintf(gRegDump + o, sizeof(gRegDump) - o, v ? "%x," : "0,", v);
+			o += (size_t)snprintf(gRegDump + o, sizeof(gRegDump) - o, v ? "%x," : "0,", v);
 		}
 	}
 	map->release();
@@ -11249,18 +10670,18 @@ static void dumpCarveoutMap(void)
 	boot_args *ba = (boot_args *)PE_state.bootArgs;
 	if (!ba || !ba->MemoryMap || !ba->MemoryMapDescriptorSize) { snprintf(gMmap, sizeof(gMmap), "noba"); return; }
 	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(ba->MemoryMap, ba->MemoryMapSize,
-	                         kIODirectionIn | kIOMemoryMapperNone, nullptr);
+	                         kIODirectionIn | (IOOptionBits)kIOMemoryMapperNone, nullptr);
 	IOMemoryMap *mm = md ? md->map() : nullptr;
 	if (!mm) { snprintf(gMmap, sizeof(gMmap), "nomap"); if (md) md->release(); return; }
 	const uint8_t *b = (const uint8_t *)(uintptr_t)mm->getVirtualAddress();
 	unsigned n = ba->MemoryMapSize / ba->MemoryMapDescriptorSize;
-	size_t o = snprintf(gMmap, sizeof(gMmap), "n=%u", n);
+	size_t o = (size_t)snprintf(gMmap, sizeof(gMmap), "n=%u", n);
 	const uint64_t lo = 0x9f000000ULL, hi = 0xc1000000ULL;
 	for (unsigned i = 0; i < n && o < sizeof(gMmap) - 40; i++) {
 		const EfiMemoryRange *e = (const EfiMemoryRange *)(b + (size_t)i * ba->MemoryMapDescriptorSize);
 		uint64_t s0 = e->PhysicalStart, s1 = s0 + e->NumberOfPages * 4096ULL;
 		if (s1 > lo && s0 < hi)
-			o += snprintf(gMmap + o, sizeof(gMmap) - o, " %u:%llx+%llx", e->Type,
+			o += (size_t)snprintf(gMmap + o, sizeof(gMmap) - o, " %u:%llx+%llx", e->Type,
 			              (unsigned long long)s0, (unsigned long long)e->NumberOfPages);
 	}
 	mm->release(); md->release();
@@ -11277,13 +10698,13 @@ static void dumpIhRing(volatile uint32_t *r)
 	uint32_t cntl = r[0x1120], w = r[0x1124], rp = r[0x1123];
 	uint64_t base = ((uint64_t)(r[0x1122] & 0xff) << 40) | ((uint64_t)r[0x1121] << 8);
 	uint32_t size = 4u << ((cntl >> 1) & 0x1f);
-	size_t o = snprintf(gIhRing, sizeof(gIhRing), "cntl=%x base=%llx sz=%x r=%x w=%x wa=%x/%x", cntl,
+	size_t o = (size_t)snprintf(gIhRing, sizeof(gIhRing), "cntl=%x base=%llx sz=%x r=%x w=%x wa=%x/%x", cntl,
 	                    (unsigned long long)base, size, rp, w, r[0x1125], r[0x1126]);
 	uint64_t phys = base;
 	if (base >= 0xf400000000ULL && base < 0xf420000000ULL) phys = base - 0xf400000000ULL + 0xa0000000ULL;
 	else if (base >= 0xf400000000ULL) { snprintf(gIhRing + o, sizeof(gIhRing) - o, " gart"); return; }
 	if (!size || size > 0x100000) { snprintf(gIhRing + o, sizeof(gIhRing) - o, " badsz"); return; }
-	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(phys, size, kIODirectionIn | kIOMemoryMapperNone, nullptr);
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(phys, size, kIODirectionIn | (IOOptionBits)kIOMemoryMapperNone, nullptr);
 	IOMemoryMap *mm = md ? md->map() : nullptr;
 	if (!mm) { snprintf(gIhRing + o, sizeof(gIhRing) - o, " nomap"); if (md) md->release(); return; }
 	const volatile uint32_t *q = (const volatile uint32_t *)(uintptr_t)mm->getVirtualAddress();
@@ -11296,12 +10717,12 @@ static void dumpIhRing(volatile uint32_t *r)
 		for (j = 0; j < 8 && cnt[j] && key[j] != d0; j++) {}
 		if (j < 8) { key[j] = d0; cnt[j]++; } else other++;
 	}
-	o += snprintf(gIhRing + o, sizeof(gIhRing) - o, " h:");
-	for (unsigned j = 0; j < 8 && cnt[j]; j++) o += snprintf(gIhRing + o, sizeof(gIhRing) - o, "%x*%u,", key[j], cnt[j]);
-	o += snprintf(gIhRing + o, sizeof(gIhRing) - o, "o%u e:", other);
+	o += (size_t)snprintf(gIhRing + o, sizeof(gIhRing) - o, " h:");
+	for (unsigned j = 0; j < 8 && cnt[j]; j++) o += (size_t)snprintf(gIhRing + o, sizeof(gIhRing) - o, "%x*%u,", key[j], cnt[j]);
+	o += (size_t)snprintf(gIhRing + o, sizeof(gIhRing) - o, "o%u e:", other);
 	for (uint32_t k = 1; k <= 4 && o < sizeof(gIhRing) - 60; k++) {
 		uint32_t e = (wi + n - k) % n;
-		o += snprintf(gIhRing + o, sizeof(gIhRing) - o, "%x/%x/%x/%x/%x;", q[e * 8], q[e * 8 + 3],
+		o += (size_t)snprintf(gIhRing + o, sizeof(gIhRing) - o, "%x/%x/%x/%x/%x;", q[e * 8], q[e * 8 + 3],
 		              q[e * 8 + 4], q[e * 8 + 5], q[e * 8 + 6]);
 	}
 	mm->release(); md->release();
@@ -11317,7 +10738,7 @@ static void dumpIhRing(volatile uint32_t *r)
 static char gStall[1100];
 static bool readPhys32(uint64_t pa, uint32_t *out, unsigned n)
 {
-	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(pa & ~0xfffULL, 0x2000, kIODirectionIn | kIOMemoryMapperNone, nullptr);
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(pa & ~0xfffULL, 0x2000, kIODirectionIn | (IOOptionBits)kIOMemoryMapperNone, nullptr);
 	IOMemoryMap *mm = md ? md->map() : nullptr;
 	if (!mm) { if (md) md->release(); return false; }
 	const volatile uint32_t *q = (const volatile uint32_t *)(uintptr_t)(mm->getVirtualAddress() + (pa & 0xfff));
@@ -11343,7 +10764,7 @@ static void snapSdmaStall(volatile uint32_t *r)
 {
 	const uint32_t B = 0x1260;
 	uint32_t ibc = r[B + 0x8a], ibr = r[B + 0x8b], ibo = r[B + 0x8c], ibl = r[B + 0x8d], ibh = r[B + 0x8e], ibs = r[B + 0x8f];
-	size_t o = snprintf(gStall, sizeof(gStall), "t=%llu rb=%x/%x st=%x ibc=%x ibr=%x ibo=%x ib=%x_%x ibs=%x",
+	size_t o = (size_t)snprintf(gStall, sizeof(gStall), "t=%llu rb=%x/%x st=%x ibc=%x ibr=%x ibo=%x ib=%x_%x ibs=%x",
 	                    (unsigned long long)uptimeSeconds(), r[B + 0x83], r[B + 0x85], r[B + 0x25], ibc, ibr, ibo, ibh, ibl, ibs);
 	uint64_t va = (((uint64_t)ibh << 32) | ibl) + ibr, pa = 0;
 	uint64_t from = va >= 96 ? va - 96 : 0;
@@ -11351,20 +10772,20 @@ static void snapSdmaStall(volatile uint32_t *r)
 		uint32_t w[32];
 		if (readPhys32(pa, w, 32)) {
 			// 'X' = the 128 bytes cross a GART page: words after the boundary may belong to another page
-			o += snprintf(gStall + o, sizeof(gStall) - o, " pa=%llx%s w:", (unsigned long long)pa,
+			o += (size_t)snprintf(gStall + o, sizeof(gStall) - o, " pa=%llx%s w:", (unsigned long long)pa,
 			              ((from & 0xfff) + 128 > 0x1000) ? "X" : "");
 			for (unsigned i = 0; i < 32 && o < sizeof(gStall) - 12; i++)
-				o += snprintf(gStall + o, sizeof(gStall) - o, "%s%x,", i == 24 ? ">" : "", w[i]);
+				o += (size_t)snprintf(gStall + o, sizeof(gStall) - o, "%s%x,", i == 24 ? ">" : "", w[i]);
 		}
-	} else o += snprintf(gStall + o, sizeof(gStall) - o, " noxlat");
+	} else o += (size_t)snprintf(gStall + o, sizeof(gStall) - o, " noxlat");
 	// 11:10: NEVER read VM_INVALIDATE_ENG*_SEM (MMHUB 0x6d1-0x6e2, GC 0x891-0x8a2): a read acquires the
 	// semaphore (boot 11:02 dump showed all 18 MMHUB SEM = 1 after our read). Only REQ/ACK (+ADDR) of both hubs.
 	static const uint32_t rg[][2] = { { 0x1A6e3, 0x1A707 }, { 0x28a3, 0x28c7 } };
 	for (unsigned k = 0; k < 2; k++) {
-		o += snprintf(gStall + o, sizeof(gStall) - o, k ? " gc:" : " mm:");
+		o += (size_t)snprintf(gStall + o, sizeof(gStall) - o, k ? " gc:" : " mm:");
 		for (uint32_t i = rg[k][0]; i < rg[k][1] && o < sizeof(gStall) - 20; i++) {
 			uint32_t v = r[i];
-			if (v && v != 0xffffffff) o += snprintf(gStall + o, sizeof(gStall) - o, "%x=%x,", i & 0xfff, v);
+			if (v && v != 0xffffffff) o += (size_t)snprintf(gStall + o, sizeof(gStall) - o, "%x=%x,", i & 0xfff, v);
 		}
 	}
 }
@@ -11438,9 +10859,9 @@ static void rceTlSample(void)
 
 static void rceTlRender(char *out, size_t n)
 {
-	size_t o = snprintf(out, n, "stall=[n=%u ms=%u max=%u] tl=[", gStallN, gStallMs, gStallMaxMs);
+	size_t o = (size_t)snprintf(out, n, "stall=[n=%u ms=%u max=%u] tl=[", gStallN, gStallMs, gStallMaxMs);
 	for (int i = 0; i < gTlN && o < n - 24; i++)
-		o += snprintf(out + o, n - o, "%u:%u,%u,%u,%u;", gTl[i].t, gTl[i].sub, gTl[i].eop,
+		o += (size_t)snprintf(out + o, n - o, "%u:%u,%u,%u,%u;", gTl[i].t, gTl[i].sub, gTl[i].eop,
 		              gTl[i].fl, gTl[i].vb);
 	if (o < n - 2) { out[o++] = ']'; out[o] = 0; }
 }
@@ -11452,7 +10873,7 @@ static void ihHistUpdate(volatile uint32_t *r, uint32_t *lastW)
 	if (!base || base >= 0xf400000000ULL || size > 0x100000) return;
 	if (!mm || base != mbase || size != msize) {
 		if (mm) { mm->release(); md->release(); mm = nullptr; md = nullptr; }
-		md = IOMemoryDescriptor::withAddressRange(base, size, kIODirectionIn | kIOMemoryMapperNone, nullptr);
+		md = IOMemoryDescriptor::withAddressRange(base, size, kIODirectionIn | (IOOptionBits)kIOMemoryMapperNone, nullptr);
 		mm = md ? md->map() : nullptr;
 		if (!mm) { if (md) { md->release(); md = nullptr; } return; }
 		mbase = base; msize = size; *lastW = r[0x1124] & (size - 1) & ~31u;
@@ -11469,9 +10890,9 @@ static void ihHistUpdate(volatile uint32_t *r, uint32_t *lastW)
 		if (j < 32) { gHk[j] = key; gHc[j]++; } else gHother++;
 	}
 	*lastW = w;
-	size_t o = snprintf(gIrqHist, sizeof(gIrqHist), "lost=%u o=%u ", gHlost, gHother);
+	size_t o = (size_t)snprintf(gIrqHist, sizeof(gIrqHist), "lost=%u o=%u ", gHlost, gHother);
 	for (unsigned j = 0; j < 32 && gHc[j] && o < sizeof(gIrqHist) - 16; j++)
-		o += snprintf(gIrqHist + o, sizeof(gIrqHist) - o, "%02x/%x*%u,", gHk[j] & 0xff, gHk[j] >> 8, gHc[j]);
+		o += (size_t)snprintf(gIrqHist + o, sizeof(gIrqHist) - o, "%02x/%x*%u,", gHk[j] & 0xff, gHk[j] >> 8, gHc[j]);
 }
 
 // IV client table of x6kfb (2026-12-09 10:15), from 0x1da3d3: idx = *(u32 *)(*(dev+0x4488) + 0x3d8 + client*0x20);
@@ -11489,9 +10910,9 @@ static void dumpIhClients(void)
 	for (unsigned c = 0; c < 32 && o < sizeof(gIhClients) - 12; c++) {
 		uint32_t idx = *(uint32_t *)(ih + 0x3d8 + c * 0x20);
 		if (idx == 0xffffffff) continue;
-		if (idx > 256) { o += snprintf(gIhClients + o, sizeof(gIhClients) - o, "%02x:?%x,", c, idx); continue; }
+		if (idx > 256) { o += (size_t)snprintf(gIhClients + o, sizeof(gIhClients) - o, "%02x:?%x,", c, idx); continue; }
 		bool fn = dec && *(uint64_t *)(dec + (uint64_t)idx * 0x38 + 0x18);
-		o += snprintf(gIhClients + o, sizeof(gIhClients) - o, "%02x:%x%s,", c, idx, fn ? "" : "!");
+		o += (size_t)snprintf(gIhClients + o, sizeof(gIhClients) - o, "%02x:%x%s,", c, idx, fn ? "" : "!");
 	}
 	if (!o) snprintf(gIhClients, sizeof(gIhClients), "none");
 }
@@ -11517,11 +10938,11 @@ static void dcnIrqSnapshot(volatile uint32_t *r)
 {
 	const uint32_t B = 0x34C0;
 	const uint32_t destMask = (1u << 2) | (1u << 9) | (1u << 16) | (1u << 19);
-	size_t o = snprintf(gDcn, sizeof(gDcn), "fx=%u ie=%u ", gDcnFixed, gDcnIeSet);
+	size_t o = (size_t)snprintf(gDcn, sizeof(gDcn), "fx=%u ie=%u ", gDcnFixed, gDcnIeSet);
 	for (uint32_t n = 0; n < 4; n++) {
 		uint32_t gs = r[B + 0x1b8a + 0x80 * n], vi = r[B + 0x1b63 + 0x80 * n];
 		uint32_t fl = r[B + 0x620 + 0xdc * n], de = r[B + 0x154 + n];
-		o += snprintf(gDcn + o, sizeof(gDcn) - o, "o%u:%x/%x/%x/%x ", n, gs, vi, fl, de);
+		o += (size_t)snprintf(gDcn + o, sizeof(gDcn) - o, "o%u:%x/%x/%x/%x ", n, gs, vi, fl, de);
 		if (!gNoDcnDest && (de & destMask)) { r[B + 0x154 + n] = de & ~destMask; gDcnFixed++; }
 		if (gDcnIntEn && (gs & ((1u << 2) | (1u << 14))) && (gs & 0x1001u) != 0x1001u) {
 			r[B + 0x1b8a + 0x80 * n] = (gs | 0x1001u) & ~((1u << 4) | (1u << 16));   // never write EVENT_CLEAR bits here
@@ -11553,7 +10974,7 @@ static unsigned countProcs(char *names, size_t nsz)
 		if (names && shown < 6 && o < nsz - 24) {
 			char nm[20] = {0};
 			proc_name(pid, nm, sizeof(nm));
-			o += snprintf(names + o, nsz - o, "%d:%s,", pid, nm);
+			o += (size_t)snprintf(names + o, nsz - o, "%d:%s,", pid, nm);
 			shown++;
 		}
 		proc_rele(pr);
@@ -11634,6 +11055,7 @@ static void sdmaSeries(volatile uint32_t *r)
 				uint32_t pre = 0;
 				pwResp = smuSendMsg(r, 0xE, 0, &pre);
 				pwN++; pwT10 = t10; pwRptr = sr; pwPending = true;
+				__atomic_fetch_add(&gP70Esc, 1u, __ATOMIC_RELAXED);
 			}
 			if (sdSame >= 8 && !sdSnapped) {
 				sdSnapped = true; snapSdmaStall(r);   // 8 x 250 ms
@@ -11645,13 +11067,13 @@ static void sdmaSeries(volatile uint32_t *r)
 			nextSample = t10 + 25;
 			sm[ns++] = { t10, rp, w, r[0x1162] & 0xffff, countProcs(nullptr, 0), r[0x34C0 + 0x1b8a], r[0x34C0 + 0x620] };
 		}
-		size_t o = snprintf(gSdmaExp, sizeof(gSdmaExp), "gcpoll=%u/%u vmppoll=%u/%u gfxinv=%u/%u/%u gcf=%x/%x mmf=%x/%x sd=%x/%x rpch=%u@%u gp=%u@%u sr=%u@%u last=%x ring=%x/%x wboff=%u vf=u%u/i%u/p%u/d%u/x%u/e%u ser:",
+		size_t o = (size_t)snprintf(gSdmaExp, sizeof(gSdmaExp), "gcpoll=%u/%u vmppoll=%u/%u gfxinv=%u/%u/%u gcf=%x/%x mmf=%x/%x sd=%x/%x rpch=%u@%u gp=%u@%u sr=%u@%u last=%x ring=%x/%x wboff=%u vf=u%u/i%u/p%u/d%u/x%u/e%u ser:",
 		                    gGcPollFixed, gGcPollSeen, gVmpPollSee, gVmpPollFix, gGfxInvOk, gGfxInvFail, gGfxInvSkip,
 		                    r[0x284b], r[0x284c], r[0x1A68b], r[0x1A68c],
 		                    r[0x12e3], r[0x12e5], rpChanges, firstR, gIhGp, gIhGpFirst, gIhSr, gIhSrFirst, gIhSrLast,
 		                    gIhRp3c, gIhWp44, gIhWbOff, gVfUpd, gVfInv, gVfPte, gVfPde, gVfDec, gVfEarly);
 		for (unsigned i = 0; i < ns && o < sizeof(gSdmaExp) - 40; i++)
-			o += snprintf(gSdmaExp + o, sizeof(gSdmaExp) - o, "%u:%x/%x/%x/p%u/g%x/f%x,", sm[i].t10, sm[i].rp, sm[i].wp,
+			o += (size_t)snprintf(gSdmaExp + o, sizeof(gSdmaExp) - o, "%u:%x/%x/%x/p%u/g%x/f%x,", sm[i].t10, sm[i].rp, sm[i].wp,
 			              sm[i].st, sm[i].np, sm[i].gs, sm[i].fl);
 		if (hot >= 3) { dumpIhRing(r); dumpAndPanic("ihstorm"); }
 		if (gpHot >= 2) {
@@ -11671,6 +11093,7 @@ static void sdmaExpThread(void *, wait_result_t)
 {
 	dumpCarveoutMap();
 	if (gNoSdmaExp) { snprintf(gSdmaExp, sizeof(gSdmaExp), "off"); return; }
+	if (!p69Paso()) { snprintf(gSdmaExp, sizeof(gSdmaExp), "nocheck"); return; }   // ficha 0070
 	while (uptimeSeconds() < 8) IOSleep(500);
 	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, findIgpu());
 	if (!pci) { snprintf(gSdmaExp, sizeof(gSdmaExp), "nopci"); return; }
@@ -11685,17 +11108,19 @@ static void sdmaExpThread(void *, wait_result_t)
 		uint32_t c = r[CNTL], rp = r[RPTR], wp = r[WPTR];
 		if ((c & 1) && wp != rp) stuck++; else stuck = 0;
 		if (stuck >= 5) {
-			size_t o = snprintf(gSdmaExp, sizeof(gSdmaExp), "t=%llu c=%x r=%x w=%x db=%x st=%x",
+			size_t o = (size_t)snprintf(gSdmaExp, sizeof(gSdmaExp), "t=%llu c=%x r=%x w=%x db=%x st=%x",
 			                    (unsigned long long)uptimeSeconds(), c, rp, wp, r[DB], r[ST]);
 			r[WPTR] = wp;
+			__atomic_fetch_add(&gP70Esc, 1u, __ATOMIC_RELAXED);
 			IOSleep(500);
-			o += snprintf(gSdmaExp + o, sizeof(gSdmaExp) - o, " A:r=%x st=%x", r[RPTR], r[ST]);
+			o += (size_t)snprintf(gSdmaExp + o, sizeof(gSdmaExp) - o, " A:r=%x st=%x", r[RPTR], r[ST]);
 			if (r[RPTR] == rp) {
 				uint32_t db = r[DB];
 				r[DB] = db & ~(1U << 28);
 				r[WPTR] = wp;
+				__atomic_fetch_add(&gP70Esc, 1u, __ATOMIC_RELAXED);
 				IOSleep(500);
-				o += snprintf(gSdmaExp + o, sizeof(gSdmaExp) - o, " B:db=%x r=%x st=%x", r[DB], r[RPTR], r[ST]);
+				o += (size_t)snprintf(gSdmaExp + o, sizeof(gSdmaExp) - o, " B:db=%x r=%x st=%x", r[DB], r[RPTR], r[ST]);
 				IOSleep(1500);
 				snprintf(gSdmaExp + o, sizeof(gSdmaExp) - o, " B2:r=%x", r[RPTR]);
 			}
@@ -11725,7 +11150,6 @@ static bool gNoAgp;
 // pone gSleeping para que la rafaga post-despertar deje de tocar MMIO antes de suspender.
 static IOReturn wakeSleepCb(void *, void *, UInt32 type, IOService *, void *, vm_size_t)
 {
-	if (type == kIOMessageSystemWillSleep && gReposoProbe) __atomic_store_n(&gRepWillTicks, mach_absolute_time(), __ATOMIC_RELAXED);
 	if (type == kIOMessageSystemWillSleep) gSleeping = 1;
 	return kIOReturnSuccess;
 }
@@ -11830,7 +11254,7 @@ static void pciDiff(char *out, size_t sz)
 }
 static bool gIrqRearm;                      // -rceIrqRearm (opt-in desde v57)
 struct IhHist { uint32_t key[32], cnt[32], other, n; };
-static IhHist gHgood, gHpost, gHnew, gHcpGood, gHcpNow;
+static IhHist gHgood, gHnew, gHcpGood, gHcpNow;
 // v59: registros CP_INT_CNTL (GFX 0x306a-c y ME1/ME2 pipe0-3 0x3085-c); bits de enable de la tabla de Apple
 static const uint32_t kCpRegs[11] = { 0x306a, 0x306b, 0x306c, 0x3085, 0x3086, 0x3087, 0x3088, 0x3089, 0x308a, 0x308b, 0x308c };
 #define CP_ENABLE_MASK 0x0DC05000u
@@ -11905,397 +11329,9 @@ static void wakeNv(const char *key, char *b, size_t cap)
 	putNvramRaw(key, b);
 	nvramForceSync(key);
 }
-// ---------------------------------------------------------------------------
-// Ficha 0020 (b): sonda P1 de pantalla (-rcePantalla). SOLO LECTURA.
-// Lee unicamente gBar5[0x34C0+offset] de los registros DCN de la ficha 0020 §2,
-// incluidos DCN_VM_FB_LOCATION_BASE/TOP, DCN_VM_FB_OFFSET y DCN_VM_AGP_BOT/TOP/BASE
-// (BAR5 0x3953..0x3958). Nunca escribe MMIO ni llama a dcnIrqSnapshot.
-// Snapshots estaticos A/B1/B2/C/D con t= y trigger; C se captura en el hook
-// existente rceTxnHb (solo copia estatica: sin allocs, locks ni NVRAM). La
-// publicacion se engancha a la rama sin panic de dumpStatePanic (pieza (a)).
-// Ficha 0022 (p1): en los mismos snapshots se leen en paralelo los 52 dwords de
-// los 4 pipes HUBP0-3/DPP0-3/OTG0-3 (kPant4Off) por gBar5[0x34C0+off], solo lectura;
-// se publican en renoirlab-pant4 sin tocar renoirlab-pant ni renoirlab-pant2.
-// ---------------------------------------------------------------------------
-static void pantTxnHook(void);
-#define PANT_BASE 0x34C0u
-#define PANT_KEYN 10u                   // subconjunto clave (ficha 0020 §3), primeros 10
-#define PANT_NREG 61u
-#define PANT4_NREG 52u                  // 4 pipes x 13 campos (ficha 0022 §3.2)
-#define PANT4_MAX 0x1cdcu               // OTG3_OTG_MASTER_EN (offset maximo)
-#define PANT_A 0
-#define PANT_B1 1
-#define PANT_B2 2
-#define PANT_C 3
-#define PANT_D 4
-// Offsets DCN (dcn_2_1_0_offset.h, BASE_IDX 2); indice BAR5 = 0x34C0+offset.
-// Primeros 10: subconjunto de deteccion de cambios (DCHUBP_CNTL, PRIMARY_SURFACE_ADDRESS,
-// SURFACE_CONFIG, OTG_CONTROL, OTG_BLANK_CONTROL, DPP_CONTROL, CNVC_SURFACE_PIXEL_FORMAT,
-// VMID_SETTINGS_0, CURSOR_CONTROL, DCN_VM_FB_LOCATION_BASE).
-static const uint16_t kPantOff[PANT_NREG] = {
-	0x05f3, 0x060a, 0x05e5, 0x1b41, 0x1b42, 0x0cc5, 0x0ccf, 0x0609, 0x0678, 0x0493,
-	0x0494, 0x0495, 0x0496, 0x0497, 0x0498,
-	0x0621, 0x0622, 0x0625, 0x060b, 0x0607, 0x061a, 0x061b, 0x061c, 0x0620,
-	0x05e6, 0x05e7, 0x05e9, 0x05ea, 0x0637, 0x0638, 0x0645,
-	0x0559, 0x055a, 0x055b, 0x0560, 0x0561, 0x0562,
-	0x1b5c, 0x1b60, 0x1b5e, 0x1b49, 0x1b4c, 0x1b8a, 0x1b63, 0x0154,
-	0x1b2a, 0x1b2f, 0x1b2b, 0x1b36, 0x1b5b,
-	0x0cc6, 0x0cd0, 0x0cee, 0x0cfc,
-	0x0679, 0x067a, 0x067b, 0x067c, 0x067d, 0x067f, 0x0ce0,
-};
-// Offsets DCN 2.1 de los 4 pipes (ficha 0022 §3.2; dcn_2_1_0_offset.h, BASE_IDX 2).
-// Por pipe i=0..3 (13 campos, en este orden): HUBPi_DCHUBP_CNTL (con HUBP_VTG_SEL
-// bits4..7), HUBPREQi_DCSURF_PRIMARY_SURFACE_ADDRESS, _HIGH, HUBPi_DCSURF_PRI_
-// VIEWPORT_DIMENSION, HUBPREQi_DCSURF_SURFACE_PITCH, HUBPi_DCSURF_SURFACE_CONFIG,
-// DPP_TOP_i_DPP_CONTROL, DPP_TOP_i_DPP_SOFT_RESET, OTGi_OTG_CONTROL,
-// OTGi_OTG_BLANK_CONTROL, OTGi_OTG_STATUS, OTGi_OTG_STATUS_FRAME_COUNT,
-// OTGi_OTG_MASTER_EN. Incrementos: HUBP +0xdc, DPP +0x16b, OTG +0x80.
-static const uint16_t kPant4Off[PANT4_NREG] = {
-	// pipe 0
-	0x05f3, 0x060a, 0x060b, 0x05ea, 0x0607, 0x05e5, 0x0cc5, 0x0cc6, 0x1b41, 0x1b42, 0x1b49, 0x1b4c, 0x1b5c,
-	// pipe 1
-	0x06cf, 0x06e6, 0x06e7, 0x06c6, 0x06e3, 0x06c1, 0x0e30, 0x0e31, 0x1bc1, 0x1bc2, 0x1bc9, 0x1bcc, 0x1bdc,
-	// pipe 2
-	0x07ab, 0x07c2, 0x07c3, 0x07a2, 0x07bf, 0x079d, 0x0f9b, 0x0f9c, 0x1c41, 0x1c42, 0x1c49, 0x1c4c, 0x1c5c,
-	// pipe 3
-	0x0887, 0x089e, 0x089f, 0x087e, 0x089b, 0x0879, 0x1106, 0x1107, 0x1cc1, 0x1cc2, 0x1cc9, 0x1ccc, 0x1cdc,
-};
-static_assert(sizeof(kPant4Off) / sizeof(kPant4Off[0]) == PANT4_NREG, "kPant4Off");
-typedef struct PantSnap {
-	uint32_t t;
-	uint32_t v[PANT_NREG];
-	uint32_t v4[PANT4_NREG];  // ficha 0022 (p1): 4 pipes en el mismo instante
-	uint8_t ok;
-	uint8_t ok4;        // 1 si v4 se leyo con gBar5Len > 0x34C0+0x1cdc
-	uint8_t valid;      // solo A: gDispPatched==0 en la captura
-	uint8_t dsrc;       // solo D: 1 transicion >=60s, 2 fallback 90-95s, 3 al publicar, 4 ultimo
-} PantSnap;
-static PantSnap gPantSnap[5];
-static PantSnap gPantPrev, gPantLatest;
-static uint32_t gPantB1Pre[PANT_NREG];
-static bool gPantB1PreOk;
-static volatile uint32_t gPantReads, gPantSkips, gPantB1T;
-static volatile int gPantCTaken;
-static int gPantDState;                 // 0 ninguna, 1 fallback, 2 transicion
-
-static inline uint32_t pantRd(uint32_t off)
-{
-	uint64_t idx = (uint64_t)PANT_BASE + off;
-	volatile uint32_t *r = gBar5;
-	if (!r || idx >= gBar5Len) return 0xbad0bad0u;
-	return r[idx];
-}
-// Copia 61 dwords de solo lectura; guardas: activa, despierto, sin reset 0016, BAR5 valido.
-static bool pantRead(PantSnap *s)
-{
-	if (!gPantOn) return false;
-	if (gSleeping) repSite(RP_S_PAN);
-	if (gSleeping || gCtxInReset > 0 || !gBar5 || gBar5Len <= (uint64_t)(PANT_BASE + 0x1b8a)) {
-		__sync_fetch_and_add(&gPantSkips, 1u);
-		return false;
-	}
-	s->t = (uint32_t)uptimeSeconds();
-	for (unsigned i = 0; i < PANT_NREG; i++) s->v[i] = pantRd(kPantOff[i]);
-	// ficha 0022 (p1): 4 pipes en paralelo; cota propia 0x34C0+0x1cdc antes de leer.
-	if (gBar5Len > (uint64_t)(PANT_BASE + PANT4_MAX)) {
-		for (unsigned i = 0; i < PANT4_NREG; i++) s->v4[i] = pantRd(kPant4Off[i]);
-		s->ok4 = 1;
-	}
-	s->ok = 1;
-	__sync_fetch_and_add(&gPantReads, 1u);
-	return true;
-}
-// Disparo C desde rceTxnHb (primer flip al presentador): solo copia estatica.
-static void pantTxnHook(void)
-{
-	if (!gPantOn || gPantSnap[PANT_C].ok) return;
-	if (gSleeping) repSite(RP_S_PTX);
-	if (gSleeping || gCtxInReset > 0) return;
-	if (!__sync_bool_compare_and_swap(&gPantCTaken, 0, 1)) return;
-	PantSnap cur;
-	memset(&cur, 0, sizeof(cur));
-	if (!pantRead(&cur)) { gPantCTaken = 0; return; }
-	gPantSnap[PANT_C] = cur;
-	__sync_synchronize();
-}
-// dcn: de solo lectura (mismo formato que gDcn, sin escribir INT_EN/DEST ni llamar dcnIrqSnapshot).
-static void pantDcnRead(char *out, size_t cap)
-{
-	if (!out || cap == 0) return;
-	out[0] = 0;
-	if (gSleeping) repSite(RP_S_PDC);
-	if (gSleeping || gCtxInReset > 0 || !gBar5) { snprintf(out, cap, "guard"); return; }
-	size_t o = (size_t)snprintf(out, cap, "fx=%u ie=%u ", gDcnFixed, gDcnIeSet);
-	for (uint32_t n = 0; n < 4; n++) {
-		if (o + 1 >= cap) break;
-		int m = snprintf(out + o, cap - o, "o%u:%x/%x/%x/%x ", n, pantRd(0x1b8a + 0x80 * n),
-		                 pantRd(0x1b63 + 0x80 * n), pantRd(0x620 + 0xdc * n), pantRd(0x154 + n));
-		if (m <= 0) break;
-		o += (size_t)m;
-		if (o >= cap) { o = cap - 1; break; }
-	}
-	if (o + 1 < cap) snprintf(out + o, cap - o, "hd=%x/%x dm=%x/%x/%x", pantRd(0x14d), pantRd(0x14f),
-	                          pantRd(0x326f), pantRd(0x3271), pantRd(0x32a0));
-}
-static void pantCat(char *dst, size_t cap, size_t *po, const char *s)
-{
-	size_t o = *po;
-	if (o + 1 >= cap) return;
-	size_t n = strlen(s);
-	if (n > cap - 1 - o) n = cap - 1 - o;
-	memcpy(dst + o, s, n);
-	o += n;
-	dst[o] = 0;
-	*po = o;
-}
-static void pantCatf(char *dst, size_t cap, size_t *po, const char *fmt, ...)
-{
-	if (*po + 1 >= cap) return;
-	va_list ap;
-	va_start(ap, fmt);
-	int n = vsnprintf(dst + *po, cap - *po, fmt, ap);
-	va_end(ap);
-	if (n > 0) {
-		size_t adv = (size_t)n;
-		if (adv >= cap - *po) adv = cap - 1 - *po;
-		*po += adv;
-	}
-}
-static const char *const kPantName[5] = { "A", "B1", "B2", "C", "D" };
-// Resumen compacto P2 (ficha 0020 (c)) para renoirlab-pant; p2=off si no esta instalado.
-static void pantP2Rec(char *dst, size_t cap, size_t *po, const P2Rec *r)
-{
-	if (r->hasRes)
-		pantCatf(dst, cap, po, "fb=%x,res1=%llx,fmt=%x,fl8=%x,d8=%x,dispA=%u,518=%u,ret=%u",
-		         (unsigned)r->fb, (unsigned long long)r->res1, (unsigned)r->fmt,
-		         (unsigned)r->fl8, (unsigned)r->d8, (unsigned)r->dispA, (unsigned)r->b518, (unsigned)r->ret);
-	else
-		pantCatf(dst, cap, po, "fb=%x,res1=0,dispA=%u,518=%u,ret=%u",
-		         (unsigned)r->fb, (unsigned)r->dispA, (unsigned)r->b518, (unsigned)r->ret);
-}
-static void pantP2Append(char *dst, size_t cap, size_t *po)
-{
-	if (!gP2On) {
-		if (gP2FailMsg[0]) pantCatf(dst, cap, po, "p2=off;p2fail=%s;", gP2FailMsg);
-		else pantCat(dst, cap, po, "p2=off;");
-		return;
-	}
-	uint32_t calls = __atomic_load_n(&gP2Calls, __ATOMIC_RELAXED);
-	uint32_t r0 = __atomic_load_n(&gP2Ret0, __ATOMIC_RELAXED);
-	uint32_t r1 = __atomic_load_n(&gP2Ret1, __ATOMIC_RELAXED);
-	pantCatf(dst, cap, po, "p2=[calls=%u,ret0=%u,ret1=%u,first=", (unsigned)calls, (unsigned)r0, (unsigned)r1);
-	uint32_t n1 = calls < P2_FIRST ? calls : P2_FIRST;
-	if (!n1) pantCat(dst, cap, po, "-");
-	for (uint32_t i = 0; i < n1; i++) {
-		if (i) pantCat(dst, cap, po, ";");
-		pantP2Rec(dst, cap, po, &gP2First[i]);
-	}
-	pantCat(dst, cap, po, ",fails=");
-	uint32_t nf = r0 < P2_FMAX ? r0 : P2_FMAX;
-	if (!nf) pantCat(dst, cap, po, "-");
-	for (uint32_t i = 0; i < nf; i++) {
-		if (i) pantCat(dst, cap, po, ";");
-		pantP2Rec(dst, cap, po, &gP2Fail[i]);
-	}
-	if (r0 > P2_FMAX) pantCatf(dst, cap, po, ";+%u", (unsigned)(r0 - P2_FMAX));
-	pantCat(dst, cap, po, "];");
-}
-// Cuerpo de renoirlab-pant: resumen P2 (o p2=off) + leyenda de offsets + snapshots A/B1/B2/C/D.
-static void pantBuildBody(char *dst, size_t cap)
-{
-	size_t o = 0;
-	dst[0] = 0;
-	pantP2Append(dst, cap, &o);
-	pantCatf(dst, cap, &o, "rd=%u;skip=%u;r=", (unsigned)gPantReads, (unsigned)gPantSkips);
-	for (unsigned i = 0; i < PANT_NREG; i++) pantCatf(dst, cap, &o, "%s%x", i ? "," : "", (unsigned)kPantOff[i]);
-	pantCat(dst, cap, &o, ";");
-	// A solo es valida como estado del firmware si se capturo con gDispPatched==0 y t_A < t_B1.
-	bool aval = gPantSnap[PANT_A].ok && gPantSnap[PANT_A].valid &&
-	            (!gPantSnap[PANT_B1].ok || gPantSnap[PANT_A].t < gPantSnap[PANT_B1].t);
-	for (unsigned k = 0; k < 5; k++) {
-		const PantSnap *s = &gPantSnap[k];
-		if (!s->ok) { pantCatf(dst, cap, &o, "%s:na;", kPantName[k]); continue; }
-		pantCatf(dst, cap, &o, "%s:t=%u,tr=%s", kPantName[k], (unsigned)s->t, kPantName[k]);
-		if (k == PANT_A) pantCatf(dst, cap, &o, ",st=%s", aval ? "valida" : "primera_muestra");
-		if (k == PANT_B1 && gPantB1PreOk) {
-			pantCat(dst, cap, &o, ",chg=");
-			bool first = true;
-			for (unsigned i = 0; i < PANT_NREG; i++) {
-				if (gPantB1Pre[i] == s->v[i]) continue;
-				if (o + 40 >= cap) { pantCat(dst, cap, &o, "..+"); break; }
-				pantCatf(dst, cap, &o, "%s%x:%x>%x", first ? "" : ",", (unsigned)kPantOff[i],
-				         (unsigned)gPantB1Pre[i], (unsigned)s->v[i]);
-				first = false;
-			}
-			if (first) pantCat(dst, cap, &o, "-");
-		}
-		if (k == PANT_D) {
-			const char *src = s->dsrc == 1 ? "tr" : s->dsrc == 2 ? "fb" : s->dsrc == 3 ? "pub" : s->dsrc == 4 ? "last" : "?";
-			pantCatf(dst, cap, &o, ",src=%s", src);
-		}
-		pantCat(dst, cap, &o, ",v=");
-		for (unsigned i = 0; i < PANT_NREG; i++) pantCatf(dst, cap, &o, "%s%x", i ? "," : "", (unsigned)s->v[i]);
-		pantCat(dst, cap, &o, ";");
-	}
-}
-// Cuerpo de renoirlab-pant4 (ficha 0022 (p1)): leyenda r4= de los 52 offsets y
-// snapshots A/B1/B2/C/D con t, st en A, src en D y v= de 52 dwords crudos.
-static void pantBuildBody4(char *dst, size_t cap)
-{
-	size_t o = 0;
-	dst[0] = 0;
-	pantCat(dst, cap, &o, "r4=");
-	for (unsigned i = 0; i < PANT4_NREG; i++) pantCatf(dst, cap, &o, "%s%x", i ? "," : "", (unsigned)kPant4Off[i]);
-	pantCat(dst, cap, &o, ";");
-	// Misma etiqueta A que renoirlab-pant: valida si gDispPatched==0 y t_A < t_B1.
-	bool aval = gPantSnap[PANT_A].ok && gPantSnap[PANT_A].valid &&
-	            (!gPantSnap[PANT_B1].ok || gPantSnap[PANT_A].t < gPantSnap[PANT_B1].t);
-	for (unsigned k = 0; k < 5; k++) {
-		const PantSnap *s = &gPantSnap[k];
-		if (!s->ok || !s->ok4) { pantCatf(dst, cap, &o, "%s:na;", kPantName[k]); continue; }
-		pantCatf(dst, cap, &o, "%s:t=%u", kPantName[k], (unsigned)s->t);
-		if (k == PANT_A) pantCatf(dst, cap, &o, ",st=%s", aval ? "valida" : "primera_muestra");
-		if (k == PANT_D) {
-			const char *src = s->dsrc == 1 ? "tr" : s->dsrc == 2 ? "fb" : s->dsrc == 3 ? "pub" : s->dsrc == 4 ? "last" : "?";
-			pantCatf(dst, cap, &o, ",src=%s", src);
-		}
-		pantCat(dst, cap, &o, ",v=");
-		for (unsigned i = 0; i < PANT4_NREG; i++) pantCatf(dst, cap, &o, "%s%x", i ? "," : "", (unsigned)s->v4[i]);
-		pantCat(dst, cap, &o, ";");
-	}
-}
-// Cuerpo de renoirlab-p2list (ficha 0022 (p2)): p2l=off si P2 no esta instalado;
-// si instalado p2l=[legacy=,caps=,skip=;fb0..fb3] con c=count, n=min(count,16),
-// +resto si count>n, l=reg:val,... y na si no hubo captura.
-static void pantBuildP2List(char *dst, size_t cap)
-{
-	size_t o = 0;
-	dst[0] = 0;
-	if (!gP2On) { pantCat(dst, cap, &o, "p2l=off"); return; }
-	uint32_t legacy = __atomic_load_n(&gP2ListLegacy, __ATOMIC_RELAXED);
-	uint32_t caps = __atomic_load_n(&gP2ListCaps, __ATOMIC_RELAXED);
-	uint32_t skip = __atomic_load_n(&gP2ListSkips, __ATOMIC_RELAXED);
-	pantCatf(dst, cap, &o, "p2l=[legacy=%u,caps=%u,skip=%u", (unsigned)legacy, (unsigned)caps, (unsigned)skip);
-	for (unsigned fb = 0; fb < P2_LIST_FB; fb++) {
-		const P2ListCap *c = &gP2List[fb];
-		pantCatf(dst, cap, &o, ";fb%u=", fb);
-		if (!c->ok || c->n == 0 || c->n > P2_LIST_N || c->count < c->n) { pantCat(dst, cap, &o, "na"); continue; }
-		pantCatf(dst, cap, &o, "c=%u,n=%u", (unsigned)c->count, (unsigned)c->n);
-		if (c->count > c->n) pantCatf(dst, cap, &o, "+%u", (unsigned)(c->count - c->n));
-		pantCat(dst, cap, &o, ",l=");
-		for (unsigned i = 0; i < c->n; i++)
-			pantCatf(dst, cap, &o, "%s%x:%x", i ? "," : "", (unsigned)c->e[i].reg, (unsigned)c->e[i].val);
-	}
-	pantCat(dst, cap, &o, "]");
-}
-// Cuerpo de renoirlab-dalupd (ficha 0026 (ii-b)): contador read-only de
-// updateSurfaceInfo. hook=off con -rceNoFlipOpt1; FAIL con Flip Option 1 activo y fallo
-// de verificacion/instalacion (o cadena flipopt no lista); on si instalado.
-static void pantBuildDalUpd(char *dst, size_t cap)
-{
-	size_t o = 0;
-	dst[0] = 0;
-	const char *hook = "off";
-	if (gFlipOpt1)
-		hook = (__atomic_load_n(&gFlipOpt1Ready, __ATOMIC_RELAXED) &&
-		        __atomic_load_n(&gDalUpdHookOk, __ATOMIC_RELAXED)) ? "on" : "FAIL";
-	uint32_t calls = __atomic_load_n(&gDalUpdCalls, __ATOMIC_RELAXED);
-	uint32_t last = __atomic_load_n(&gDalUpdLast, __ATOMIC_RELAXED);
-	uint32_t err = __atomic_load_n(&gDalUpdErr, __ATOMIC_RELAXED);
-	static const char *const stepName[8] = { "0", "run", "i", "ii", "iib", "iii", "iv", "ok" };
-	int st = __atomic_load_n(&gFlipOpt1Step, __ATOMIC_RELAXED);
-	if (__atomic_load_n(&gFlipOpt1Once, __ATOMIC_ACQUIRE) == 1) st = 1;
-	if (st < 0 || st > 7) st = 0;
-	char why[sizeof(gFlipOpt1Why)];
-	why[0] = 0;
-	if (__atomic_load_n(&gFlipOpt1Once, __ATOMIC_ACQUIRE) == 2) memcpy(why, gFlipOpt1Why, sizeof(why));
-	why[sizeof(why) - 1] = 0;
-	uint32_t skip = __atomic_load_n(&gFlipOpt1Skip, __ATOMIC_RELAXED);
-	pantCatf(dst, cap, &o, "dalupd=[hook=%s,step=%s,skip=%u,why=%s,calls=%u,last=%x,err=%u]",
-	         hook, stepName[st], skip, why, calls, last, err);
-}
-// Cuerpo de renoirlab-bwbox (ficha 0029): sonda de SOLO LECTURA de las globales de X6000FB
-// rn_bw_params (+0x2bbfa0), dcn2_1_soc.clock_limits (+0x2bcaa8) y num_states (+0x2bce08)
-// sobre gFbImg. cl se lee como uint64_t crudo y se publica con %llx (sin double en el kext).
-static void pantBuildBwBox(char *dst, size_t cap)
-{
-	size_t o = 0;
-	dst[0] = 0;
-	if (!gFbImg) {
-		pantCatf(dst, cap, &o, "bwbox=[ok=0;why=nofbimg]");
-		return;
-	}
-	if (*(const volatile uint32_t *)(uintptr_t)gFbImg != 0xFEEDFACF) {
-		pantCatf(dst, cap, &o, "bwbox=[ok=0;why=badbase]");
-		return;
-	}
-	const uint64_t bw = gFbImg + 0x2bbfa0ULL;
-	const uint64_t cl = gFbImg + 0x2bcaa8ULL;
-	const uint64_t nstA = gFbImg + 0x2bce08ULL;
-	uint32_t ne = *(const volatile uint32_t *)(uintptr_t)(bw + 0x12cULL);
-	uint32_t nst = *(const volatile uint32_t *)(uintptr_t)nstA;
-	uint32_t nck = ne > 8 ? 8 : ne;
-	uint32_t ncl = nst > 8 ? 8 : nst;
-	pantCatf(dst, cap, &o, "bwbox=[ok=1;ne=%u;nst=%u;ck=", (unsigned)ne, (unsigned)nst);
-	if (ne == 0) pantCat(dst, cap, &o, "-");
-	for (uint32_t i = 0; i < nck; i++) {
-		uint64_t e = bw + 0x0cULL + 0x24ULL * i;
-		uint32_t volt = *(const volatile uint32_t *)(uintptr_t)(e + 0x00);
-		uint32_t dcf  = *(const volatile uint32_t *)(uintptr_t)(e + 0x04);
-		uint32_t fclk = *(const volatile uint32_t *)(uintptr_t)(e + 0x08);
-		uint32_t mem  = *(const volatile uint32_t *)(uintptr_t)(e + 0x0c);
-		uint32_t soc  = *(const volatile uint32_t *)(uintptr_t)(e + 0x10);
-		pantCatf(dst, cap, &o, "%s%u:%u/%u/%u/%u/%u", i ? "," : "", (unsigned)i,
-		         (unsigned)volt, (unsigned)dcf, (unsigned)fclk, (unsigned)soc, (unsigned)mem);
-	}
-	pantCat(dst, cap, &o, ";cl=");
-	if (nst == 0) pantCat(dst, cap, &o, "-");
-	else for (uint32_t i = 0; i <= ncl; i++) {
-		uint64_t e = cl + 0x60ULL * i;
-		uint64_t dcf  = *(const volatile uint64_t *)(uintptr_t)(e + 0x10);
-		uint64_t soc  = *(const volatile uint64_t *)(uintptr_t)(e + 0x18);
-		uint64_t dram = *(const volatile uint64_t *)(uintptr_t)(e + 0x28);
-		uint64_t fclk = *(const volatile uint64_t *)(uintptr_t)(e + 0x30);
-		pantCatf(dst, cap, &o, "%s%u:%llx/%llx/%llx/%llx", i ? "," : "", (unsigned)i,
-		         (unsigned long long)dcf, (unsigned long long)soc,
-		         (unsigned long long)dram, (unsigned long long)fclk);
-	}
-	if (ne > 8 || nst > 8) pantCat(dst, cap, &o, ";cap=1");
-	pantCat(dst, cap, &o, "]");
-}
-// Cuerpo de renoirlab-pant2: estado de driver para atribucion + dcn: solo lectura.
-static void pantBuild2(char *dst, size_t cap)
-{
-	size_t o = 0;
-	dst[0] = 0;
-	char t5b[256];
-	t5Format(t5b, sizeof(t5b));
-	char dcnb[700];
-	pantDcnRead(dcnb, sizeof(dcnb));
-	const char *tail = gAccLog;
-	size_t n = gAccLogLen;
-	if (n > 420) tail = gAccLog + (n - 420);
-	pantCatf(dst, cap, &o, "vphys=%llx vsz=%llx x5b=%llx fb=%llx ",
-	         (unsigned long long)gVramPhys, (unsigned long long)gVramSize,
-	         (unsigned long long)gX5Base, (unsigned long long)gFbImg);
-	pantCatf(dst, cap, &o, "txn=[%s] ", gTxn[0] ? gTxn : "-");
-	pantCatf(dst, cap, &o, "nb=[vbl=%u g=%ums/%ums n=%u vu=%u vs=%u o=%u] ",
-	         (unsigned)gNbCount[0], (unsigned)(gNbGapN ? gNbGapSum / gNbGapN : 0),
-	         (unsigned)gNbGapMax, (unsigned)gNbGapN, (unsigned)gNbCount[1],
-	         (unsigned)gNbCount[2], (unsigned)gNbCount[3]);
-	pantCatf(dst, cap, &o, "nbev=[b0=%llx b8=%llx e0=%llx e8=%llx c8=%llx d0=%llx] ",
-	         (unsigned long long)(gFbObjV ? *(volatile uint64_t *)(gFbObjV + 0x89B0) : 0),
-	         (unsigned long long)(gFbObjV ? *(volatile uint64_t *)(gFbObjV + 0x89B8) : 0),
-	         (unsigned long long)(gFbObjV ? *(volatile uint64_t *)(gFbObjV + 0x89E0) : 0),
-	         (unsigned long long)(gFbObjV ? *(volatile uint64_t *)(gFbObjV + 0x89E8) : 0),
-	         (unsigned long long)(gFbObjV ? *(volatile uint64_t *)(gFbObjV + 0x89C8) : 0),
-	         (unsigned long long)(gFbObjV ? *(volatile uint64_t *)(gFbObjV + 0x89D0) : 0));
-	pantCatf(dst, cap, &o, "%s ", t5b);
-	pantCatf(dst, cap, &o, "acc=[%s] dcnRO=[%s]", tail, dcnb);
-}
 // Publica un cuerpo en NVRAM con cabecera fresca b=/t= y tope 1800 por clave; si no cabe,
 // reparte en claves adicionales con la misma cabecera: baseKey, baseKey+"b", baseKey+"c"...
-static void pantPutKeys(const char *baseKey, const char *body)
+static void putNvramBody(const char *baseKey, const char *body)
 {
 	char hdr[48];
 	snprintf(hdr, sizeof(hdr), "b=%x t=%llu ", (unsigned)gBootTag, (unsigned long long)uptimeSeconds());
@@ -12328,64 +11364,6 @@ static void pantPutKeys(const char *baseKey, const char *body)
 		off += take;
 	}
 }
-static void pantPublish(void)
-{
-	if (!gPantOn) return;
-	__sync_synchronize();
-	if (!gPantSnap[PANT_D].ok) {
-		PantSnap d;
-		memset(&d, 0, sizeof(d));
-		if (pantRead(&d)) {
-			d.dsrc = 3;
-			gPantSnap[PANT_D] = d;
-		} else if (gPantLatest.ok) {
-			PantSnap l = gPantLatest;
-			l.dsrc = 4;
-			gPantSnap[PANT_D] = l;
-		}
-	}
-	static char body1[16384];
-	static char body2[4096];
-	static char body4[8192];
-	static char bodyP2L[4096];
-	static char bodyDal[256];
-	static char bodyBw[2048];
-	pantBuildBody(body1, sizeof(body1));
-	pantPutKeys("renoirlab-pant", body1);
-	pantBuild2(body2, sizeof(body2));
-	pantPutKeys("renoirlab-pant2", body2);
-	pantBuildBody4(body4, sizeof(body4));
-	pantPutKeys("renoirlab-pant4", body4);
-	pantBuildP2List(bodyP2L, sizeof(bodyP2L));
-	pantPutKeys("renoirlab-p2list", bodyP2L);
-	pantBuildDalUpd(bodyDal, sizeof(bodyDal));
-	pantPutKeys("renoirlab-dalupd", bodyDal);
-	pantBuildBwBox(bodyBw, sizeof(bodyBw));
-	pantPutKeys("renoirlab-bwbox", bodyBw);
-}
-// Ficha 0031: publicacion de la sonda H6 (independiente de gPantOn), desde el hilo de dump.
-static void h6Publish(void)
-{
-	if (!gH6On) return;
-	__sync_synchronize();
-	char body[256];
-	if (gH6Why) {
-		snprintf(body, sizeof(body), "h6=[ok=0;why=patch%u%s]", (unsigned)gH6Why, gH6RestoreFail ? ";restore=FAIL" : "");
-	} else if (!gH6Tried) {
-		snprintf(body, sizeof(body), "h6=[ok=0;why=noinst]");
-	} else if (gH6Cap != 2) {
-		snprintf(body, sizeof(body), "h6=[ok=0;why=nocap]");
-	} else {
-		static const char *const brn[6] = { "vlevel", "mpo", "odm1", "odm2", "dsc", "other" };
-		uint64_t ns = 0;
-		absolutetime_to_nanoseconds(gH6C.abs, &ns);
-		snprintf(body, sizeof(body),
-		         "h6=[ok=1;t=%llu;br=%s;vl1=%d;vl2=%d;nst=%u;p2=%u;pipe=%u;st=%u;idx=%u]",
-		         (unsigned long long)(ns / 1000000000ULL), brn[gH6C.br < 6 ? gH6C.br : 5],
-		         (int)gH6C.vl1, (int)gH6C.vl2, gH6C.nst, gH6C.p2, gH6C.pipe, gH6C.st, gH6C.idx);
-	}
-	pantPutKeys("renoirlab-h6", body);
-}
 // Ficha 0034: publica el estado del swizzle 0 (-rceNoSwz0 lo apaga) en renoirlab-swz (clave propia, corta, sin truncar).
 static void swz0Publish(void)
 {
@@ -12393,58 +11371,7 @@ static void swz0Publish(void)
 	__sync_synchronize();
 	if (gSwz0Dbg[0]) snprintf(body, sizeof(body), "swz=[%s;%s]", swz0Text(), gSwz0Dbg);
 	else snprintf(body, sizeof(body), "swz=[%s]", swz0Text());
-	pantPutKeys("renoirlab-swz", body);
-}
-// Hilo de sondeo P1 (~200 ms): A en la primera lectura; B1 en el primer cambio del
-// subconjunto clave; B2 si hay segundo cambio <10 s; D en primer cambio >=60 s o
-// fallback en la ventana ~90-95 s; hasta ~180 s.
-static void pantallaThread(void *, wait_result_t)
-{
-	if (!gPantOn) return;
-	accMark("pantalla:on");
-	for (unsigned i = 0; i < 1500 && !(gBar5 && gBar5Len > (uint64_t)(PANT_BASE + 0x1b8a)); i++) IOSleep(50);
-	if (!(gBar5 && gBar5Len > (uint64_t)(PANT_BASE + 0x1b8a))) { accMark("pantalla:FAIL nobar5"); return; }
-	for (;;) {
-		if ((uint32_t)uptimeSeconds() >= 180u) break;
-		PantSnap cur;
-		memset(&cur, 0, sizeof(cur));
-		if (pantRead(&cur)) {
-			gPantLatest = cur;
-			if (!gPantSnap[PANT_A].ok) {
-				cur.valid = (gDispPatched == 0) ? 1 : 0;
-				gPantSnap[PANT_A] = cur;
-				gPantPrev = cur;
-			} else {
-				bool chg = false;
-				for (unsigned i = 0; i < PANT_KEYN; i++)
-					if (cur.v[i] != gPantPrev.v[i]) { chg = true; break; }
-				if (chg) {
-					if (!gPantSnap[PANT_B1].ok) {
-						gPantSnap[PANT_B1] = cur;
-						for (unsigned i = 0; i < PANT_NREG; i++) gPantB1Pre[i] = gPantPrev.v[i];
-						gPantB1PreOk = true;
-						gPantB1T = cur.t;
-					} else if (!gPantSnap[PANT_B2].ok && cur.t >= gPantB1T && (cur.t - gPantB1T) < 10u) {
-						gPantSnap[PANT_B2] = cur;
-					}
-					if (cur.t >= 60u && gPantDState != 2) {
-						PantSnap d = cur;
-						d.dsrc = 1;
-						gPantSnap[PANT_D] = d;
-						gPantDState = 2;
-					}
-				}
-				if (gPantDState == 0 && cur.t >= 90u) {
-					PantSnap d = cur;
-					d.dsrc = 2;
-					gPantSnap[PANT_D] = d;
-					gPantDState = 1;
-				}
-				gPantPrev = cur;
-			}
-		}
-		IOSleep(200);
-	}
+	putNvramBody("renoirlab-swz", body);
 }
 // v57: bloque DCN de solo lectura (registros de interrupcion de pantalla y fallos de MMHUB).
 #define DCN_N 23
@@ -12555,7 +11482,6 @@ static void pmBootSample(volatile uint32_t *r)
 	uint32_t a = 0;
 	gPm.rs[0] = smuQuery(r, PM_MSG_GETMINGFXCLK, 0, &a); gPm.fwMin = a;
 	gPm.rs[1] = smuQuery(r, PM_MSG_GETMAXGFXCLK, 0, &a); gPm.fwMax = a;
-	if (gSleeping) repSite(RP_S_PMB);
 	for (unsigned i = 0; i < 10 && !gSleeping; i++) {
 		uint32_t st = gfxoffStatus(r), g = 0, f = 0;
 		gPm.st[st & 3]++;
@@ -12661,7 +11587,6 @@ static void cpIntStep(volatile uint32_t *r, uint64_t dms, unsigned seq, CpInt *c
 			}
 		};
 		ap("%u:", t, 0, 0, 0);
-		if (gSleeping) repSite(RP_S_CP);
 		if (gSleeping || !gcReadable(r)) { c->skip++; ap("skip;", 0, 0, 0, 0); }
 		else {
 			unsigned shown = 0;
@@ -12695,9 +11620,9 @@ static void cpIntStep(volatile uint32_t *r, uint64_t dms, unsigned seq, CpInt *c
 		char *b = gWakeDiff;
 		int o = snprintf(b, sizeof(gWakeDiff), "w=%u good=", seq);
 		for (unsigned i = 0; i < 11 && o > 0; i++)
-			o += snprintf(b + o, sizeof(gWakeDiff) - (size_t)o, ((gCpGoodMask >> i) & 1) ? "%x." : "-.", gCpGood[i]);
+			o += (size_t)snprintf(b + o, sizeof(gWakeDiff) - (size_t)o, ((gCpGoodMask >> i) & 1) ? "%x." : "-.", gCpGood[i]);
 		if (o > 0)
-			o += snprintf(b + o, sizeof(gWakeDiff) - (size_t)o, " fix=%u/%u skip=%u nocp=%u|%s", c->fix, c->fixOk, c->skip,
+			o += (size_t)snprintf(b + o, sizeof(gWakeDiff) - (size_t)o, " fix=%u/%u skip=%u nocp=%u|%s", c->fix, c->fixOk, c->skip,
 			              gNoCpInt ? 1 : 0, gCpSer);
 		wakeNv("renoirlab-cp", b, sizeof(gWakeDiff));
 	}
@@ -12721,7 +11646,6 @@ static void tsBegin(void)
 }
 static void tsSample(void)
 {
-	if (!gNoTsProbe && gSleeping) repSite(RP_S_TS);
 	if (gNoTsProbe || gSleeping) return;
 	gTsSmp++;
 	for (unsigned i = 0; i < 32; i++) {
@@ -12793,7 +11717,6 @@ static void tsThread(void *arg, wait_result_t)
 		if (dms >= 70000) break;
 		IOSleep(100);
 	}
-	if (gSleeping) repSite(RP_S_TSW);
 	if (!gSleeping && gWakeSeq == seq) tsPublish("RenoirWakeTsFin", "renoirlab-ts70", seq);
 	__sync_lock_release(&gTsBusy);
 }
@@ -12811,7 +11734,6 @@ static void tsBootSample(void)
 	if (gNoTsProbe || __sync_lock_test_and_set(&gTsBusy, 1)) return;
 	memset(&gTsW, 0, sizeof(gTsW));
 	tsPublish("RenoirWakeTsBootA", nullptr, 0);
-	if (gSleeping) repSite(RP_S_TSB);
 	for (unsigned i = 0; i < 100 && !gSleeping; i++) { tsSample(); IOSleep(100); }
 	if (!gSleeping) tsPublish("RenoirWakeTsBootB", "renoirlab-ts0", 0);
 	__sync_lock_release(&gTsBusy);
@@ -12825,7 +11747,6 @@ static void irqRearmThread(void *, wait_result_t)
 	gRearmGpBefore = gIhGp;
 	gRearmN = 0;
 	if (!self) return;
-	if (gSleeping) repSite(RP_S_IRQ);
 	for (unsigned i = 0; i < 32 && !gSleeping; i++) {
 		void *h = gSiH[i];
 		if (!h || !(gSiState[i] == 1 || gSiGood[i] == 1)) continue;
@@ -12865,7 +11786,6 @@ static void wakeBurst(volatile uint32_t *r, unsigned seq)
 	const bool pmOn = !gNoPmWake && gBar5Len > PM_GFXOFF_REG + 1;
 	if (!wakePublish(r, seq, "RenoirWake0", 1, "det", rew)) { wakeEnd(seq, 'f'); return; }
 	for (;;) {
-		if (gSleeping) repSite(RP_S_WK);
 		if (gSleeping) { wakeEnd(seq, 's'); return; }
 		if (gWakeSeq != seq) { wakeEnd(seq, 'n'); return; }
 		uint64_t dms = wakeMs() - t0;
@@ -12946,7 +11866,6 @@ static void wakeBurst(volatile uint32_t *r, unsigned seq)
 			wakeNv("renoirlab-dx", gWakeDiff, sizeof(gWakeDiff));
 		}
 		// v56 +12 s: rearme de las fuentes (una vez por despertar, tras guardar lo anterior)
-		if (gIrqRearm && !gRearmStarted && dms >= 12000 && gSleeping) repSite(RP_S_WKR);
 		if (gIrqRearm && !gRearmStarted && dms >= 12000 && !gSleeping) {
 			gRearmStarted = 1;
 			thread_t th = nullptr;
@@ -12971,7 +11890,6 @@ static void wakeBurst(volatile uint32_t *r, unsigned seq)
 static void wakePoll(volatile uint32_t *r, unsigned seen)
 {
 	uint64_t t0 = uptimeSeconds();
-	if (gSleeping) repSite(RP_S_WP);
 	while (!gSleeping && gWakeSeq == seen && uptimeSeconds() - t0 < 10) {
 		if (r[0x1285] == 0xffffffff) return;
 		if (gAgpTop) agpApply(r, gAgpTop, gAgpBot);
@@ -13012,7 +11930,15 @@ static void agpFixThread(void *, wait_result_t)
 		if (pci) map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
 		if (!map) IOSleep(100);
 	}
-	if (!map || map->getLength() < 0x1A834 * 4) { accMark("agp:nomap"); if (map) map->release(); return; }
+	if (!map || map->getLength() < 0x1A834 * 4) {
+		accMark("agp:nomap");
+		if (map) map->release();
+		if (gVramForceMB && p69Paso()) {   // ficha 0070: publicacion forzada (antes en probe), tras la comprobacion
+			IOService *ig = gIgpuNode ? gIgpuNode : findIgpu();
+			if (ig) { applyVramProps(ig, (uint64_t)gVramForceMB << 20); __atomic_fetch_add(&gP70Esc, 1u, __ATOMIC_RELAXED); }
+		}
+		return;
+	}
 	volatile uint32_t *r = (volatile uint32_t *)(uintptr_t)map->getVirtualAddress();
 	gBar5Len = map->getLength() / 4;
 	gBar5 = r;   // 10:50: kept mapped for the SDMA reset hook (map intentionally not released)
@@ -13022,14 +11948,20 @@ static void agpFixThread(void *, wait_result_t)
 	{
 		uint32_t fo = r[0x1A817], fb = r[0x1A82c] & 0xffffff, ft = r[0x1A82d] & 0xffffff;
 		if (fo && ft >= fb) { gVramSize = (uint64_t)(ft - fb + 1) << 24; gVramPhys = (uint64_t)fo << 24; }
+		char v[64]; snprintf(v, sizeof(v), "vram:%llx+%llx", (unsigned long long)gVramPhys, (unsigned long long)gVramSize);
+		// Ficha 0070: de aqui en adelante se escribe; solo si la comprobacion salio bien.
+		if (!p69Paso()) { accMark(v); accMark("agp:nocheck"); return; }
+		if (gVramForceMB) {   // antes en probe(); el valor forzado manda sobre el leido
+			IOService *ig = gIgpuNode ? gIgpuNode : findIgpu();
+			if (ig) { applyVramProps(ig, (uint64_t)gVramForceMB << 20); __atomic_fetch_add(&gP70Esc, 1u, __ATOMIC_RELAXED); }
+		}
 		// v50 (UMA): el tamano real del carve-out del firmware pasa a ser la VRAM que ve el driver
 		// (si el BIOS reserva mas de 512 MB). -rceVramMB manda sobre esto.
 		if (gVramSize && !gVramForceMB && gVramSize != gVramPropApplied) {
 			gVramPropApplied = gVramSize;
 			IOService *ig = findIgpu();
-			if (ig) applyVramProps(ig, gVramSize);
+			if (ig) { applyVramProps(ig, gVramSize); __atomic_fetch_add(&gP70Esc, 1u, __ATOMIC_RELAXED); }
 		}
-		char v[64]; snprintf(v, sizeof(v), "vram:%llx+%llx", (unsigned long long)gVramPhys, (unsigned long long)gVramSize);
 		accMark(v);
 	}
 	{
@@ -13112,20 +12044,20 @@ static void dumpHubRegs(void)
 		0x2904, // VM_CONTEXT12_PAGE_TABLE_BASE_ADDR_HI32 (0x0904)
 		0x28bb, // VM_INVALIDATE_ENG6_ACK (0x08bb)
 	};
-	o += snprintf(gHubDump + o, sizeof(gHubDump) - o, "gcx:");
+	o += (size_t)snprintf(gHubDump + o, sizeof(gHubDump) - o, "gcx:");
 	for (unsigned q = 0; q < sizeof(gcxIdx) / sizeof(gcxIdx[0]); q++) {
 		uint32_t i = gcxIdx[q];
 		if ((size_t)i * 4 + 4 > len) break;
-		o += snprintf(gHubDump + o, sizeof(gHubDump) - o, "%x=%x,", i, r[i]);
+		o += (size_t)snprintf(gHubDump + o, sizeof(gHubDump) - o, "%x=%x,", i, r[i]);
 	}
-	o += snprintf(gHubDump + o, sizeof(gHubDump) - o, " mm:");
+	o += (size_t)snprintf(gHubDump + o, sizeof(gHubDump) - o, " mm:");
 	for (unsigned k = 0; k < sizeof(ranges) / sizeof(ranges[0]); k++) {
-		if (k == 5) o += snprintf(gHubDump + o, sizeof(gHubDump) - o, " gc:");
-		if (k == 6) o += snprintf(gHubDump + o, sizeof(gHubDump) - o, " ih:");
+		if (k == 5) o += (size_t)snprintf(gHubDump + o, sizeof(gHubDump) - o, " gc:");
+		if (k == 6) o += (size_t)snprintf(gHubDump + o, sizeof(gHubDump) - o, " ih:");
 		for (uint32_t i = ranges[k][0]; i < ranges[k][1] && o < sizeof(gHubDump) - 24; i++) {
 			if ((size_t)i * 4 + 4 > len) break;
 			uint32_t v = r[i];
-			if (v && v != 0xffffffff) o += snprintf(gHubDump + o, sizeof(gHubDump) - o, "%x=%x,", i, v);
+			if (v && v != 0xffffffff) o += (size_t)snprintf(gHubDump + o, sizeof(gHubDump) - o, "%x=%x,", i, v);
 		}
 	}
 	map->release();
@@ -13256,104 +12188,13 @@ static void dumpStatePanic(void *, wait_result_t)
 		putNvramRaw("renoirlab-state2", p2);
 		nvramForceSync("renoirlab-state2");
 	}
-	if (gPantOn) pantPublish();   // ficha 0020 (b): P1 renoirlab-pant / renoirlab-pant2
-	if (gH6On) h6Publish();       // ficha 0031: renoirlab-h6
 	if (gSwz0On) swz0Publish();   // ficha 0034: renoirlab-swz
 }
 
-// ficha 0036: hilo de la sonda -rceReposoProbe. Lee los contadores atomicos cada 250 ms y publica como maximo
-// 1 linea/s (primera "armado"; despues solo con gSleeping==1 o transicion pendiente). Canal: kprintf("%s") y la
-// clave NVRAM renoirlab-rep (primera de dormido, cada >= 5 s dormido, despierto). Solo este hilo formatea/publica.
-static char gRepLine[768];
-static uint64_t repTicksMs(uint64_t t)
-{
-	uint64_t ns = 0;
-	absolutetime_to_nanoseconds(t, &ns);
-	return ns / 1000000ULL;
-}
-static void reposoProbeThread(void *, wait_result_t)
-{
-	struct Cn { volatile uint32_t *c; volatile uint64_t *f; uint32_t prev; uint64_t last; };
-	static Cn cn[11 + 4 + RP_S_N];
-	static const char *const sid[RP_S_N] = { "ih", "tlb", "hdmi", "dsp1", "dsp2", "fix", "vbl", "txn1", "txn2", "pan",
-		"ptx", "pdc", "pmb", "cp", "ts", "tsw", "tsb", "irq", "wk", "wkr", "wp" };
-	for (unsigned i = 1; i <= 11; i++) { cn[i - 1].c = &gRepCntCf[i]; cn[i - 1].f = &gRepFirstCf[i]; }
-	cn[11].c = &gRepCntCtxRep;       cn[11].f = &gRepFirstCtxRep;
-	cn[12].c = &gRepCntCtxSleep;     cn[12].f = &gRepFirstCtxSleep;
-	cn[13].c = &gRepCntGate;         cn[13].f = &gRepFirstGate;
-	cn[14].c = &gRepCntGateSleep;    cn[14].f = &gRepFirstGateSleep;
-	for (unsigned i = 0; i < RP_S_N; i++) { cn[15 + i].c = &gRepCntSite[i]; cn[15 + i].f = &gRepFirstSite[i]; }
-	const unsigned N = 15 + RP_S_N;
-	unsigned seq = 0;
-	uint64_t lastLog = 0, lastNv = 0;
-	int lastGs = 0;
-	bool sawSleep = false, first = true, nvDormido = false;
-	for (;;) {
-		uint64_t now = wakeMs();
-		int gs = gSleeping ? 1 : 0;
-		for (unsigned i = 0; i < N; i++) {
-			uint32_t c = __atomic_load_n(cn[i].c, __ATOMIC_RELAXED);
-			if (c != cn[i].prev) { cn[i].prev = c; cn[i].last = now; }
-		}
-		if (gs) sawSleep = true;
-		bool pend = (gs != lastGs);
-		if (first || ((pend || gs) && now - lastLog >= 1000)) {
-			const char *fase = first ? "armado" : (gs ? "dormido" : "despierto");
-			uint64_t will = __atomic_load_n(&gRepWillTicks, __ATOMIC_RELAXED);
-			size_t o = 0, cap = sizeof(gRepLine);
-			#define RPAP(...) do { if (o < cap) { int w_ = snprintf(gRepLine + o, cap - o, __VA_ARGS__); if (w_ > 0) o += (size_t)w_; } } while (0)
-			RPAP("RenoirEnable: reposo seq=%u fase=%s t=%llums gs=%d dt=%llums will=%llums", ++seq, fase,
-			     (unsigned long long)now, gs, (unsigned long long)(lastLog ? now - lastLog : 0),
-			     (unsigned long long)(will ? repTicksMs(will) : 0));
-			RPAP(" ctx=%u ctxs=%u", (unsigned)cn[11].prev, (unsigned)cn[12].prev);
-			for (unsigned i = 0; i < 11; i++) {
-				uint64_t f = cn[i].prev ? repTicksMs(__atomic_load_n(cn[i].f, __ATOMIC_RELAXED)) : 0;
-				RPAP(" r%u=%u@%llu..%llu", i + 1, (unsigned)cn[i].prev, (unsigned long long)f,
-				     (unsigned long long)(cn[i].prev ? cn[i].last : 0));
-			}
-			for (unsigned i = 13; i < 15; i++) {
-				uint64_t f = cn[i].prev ? repTicksMs(__atomic_load_n(cn[i].f, __ATOMIC_RELAXED)) : 0;
-				RPAP(" %s=%u@%llu..%llu", i == 13 ? "gate" : "gsgate", (unsigned)cn[i].prev,
-				     (unsigned long long)f, (unsigned long long)(cn[i].prev ? cn[i].last : 0));
-			}
-			RPAP(" sit=");
-			bool any = false;
-			for (unsigned i = 0; i < RP_S_N; i++) {
-				Cn &x = cn[15 + i];
-				if (!x.prev) continue;
-				RPAP("%s%s:%u@%llu..%llu", any ? ";" : "", sid[i], (unsigned)x.prev,
-				     (unsigned long long)repTicksMs(__atomic_load_n(x.f, __ATOMIC_RELAXED)), (unsigned long long)x.last);
-				any = true;
-			}
-			if (!any) RPAP("-");
-			#undef RPAP
-			kprintf("%s", gRepLine);
-			bool nv = false;
-			if (gs) { if (!nvDormido || now - lastNv >= 5000) { nv = true; nvDormido = true; } }
-			else if (!first && sawSleep) nv = true;
-			if (nv) {
-				lastNv = now;
-				putNvramRaw("renoirlab-rep", gRepLine);
-				nvramForceSync("renoirlab-rep");
-			}
-			lastLog = wakeMs();
-			lastGs = gs;
-			first = false;
-		}
-		IOSleep(250);
-	}
-}
-static void startReposoProbe(void)
-{
-	thread_t th = nullptr;
-	if (kernel_thread_start(&reposoProbeThread, nullptr, &th) == KERN_SUCCESS)
-		thread_deallocate(th);
-}
-
-// Ficha 0064: UUID del kernel de macOS 26.7.3 (25G342); en xnu es char kernel_uuid_string[37]
-// (fuentes-publicas/xnu/osfmk/kern/debug.c:365). Valor: apple/kernel-kdk-26.7.3, dwarfdump --uuid.
+// Ficha 0064/0071: UUID del kernel; en xnu es char kernel_uuid_string[37]
+// (fuentes-publicas/xnu/osfmk/kern/debug.c:365). Solo se admiten las filas de kRceVersions:
+// 26.7.3 (25G342, 28267FD5...) y 26.7.4 (25G429, B4B45553...).
 extern "C" char kernel_uuid_string[];
-static const char kKernelUuid25G342[] = "28267FD5-3E1E-3686-8A1C-E73E2466FCFB";
 static bool gOtraVersion;
 
 extern "C" kern_return_t RenoirEnable_kern_start(kmod_info_t *, void *)
@@ -13398,11 +12239,12 @@ extern "C" kern_return_t RenoirEnable_kern_start(kmod_info_t *, void *)
 	gLive = !bootArg("-rceDry") && !bootArg("-rceNoLive");
 	// Ficha 0064: la comprobacion de version va aqui, antes de abrir personalidades, publicar
 	// propiedades o lanzar hilos de parcheo: todo eso cuelga de gLive. Sin boot-arg de escape.
-	gOtraVersion = strncmp(kernel_uuid_string, kKernelUuid25G342, 37) != 0;
+	gRceVersionRow = rceVersionRowForKernel(kernel_uuid_string);
+	gOtraVersion = (gRceVersionRow < 0);
 	if (gOtraVersion) {
 		gLive = false;
-		IOLog(RCE_TAG "esta version de macOS no esta soportada (solo 26.7.3 / 25G342): UUID del kernel encontrado=%.36s esperado=%s; el driver queda apagado\n",
-		      kernel_uuid_string, kKernelUuid25G342);
+		IOLog(RCE_TAG "esta version de macOS no esta soportada (solo 26.7.3 / 25G342, 26.7.4 / 25G429 y 26.7.5 / 25G450): UUID del kernel encontrado=%.36s; el driver queda apagado\n",
+		      kernel_uuid_string);
 	}
 	gNoSdmaPwr = bootArg("-rceNoSdmaPwr");
 	gDcnIntEn = !bootArg("-rceNoDcnIntEn");
@@ -13481,12 +12323,8 @@ extern "C" kern_return_t RenoirEnable_kern_start(kmod_info_t *, void *)
 	gNoVmpPoll = bootArg("-rceNoVmpPoll");
 	gNoGfxInv = bootArg("-rceNoGfxInv");
 	gDumpNoPanic = bootArg("-rceDumpNoPanic");   // ficha 0020 (a): rceDumpAt sin panic
-	gPantOn = bootArg("-rcePantalla");           // ficha 0020 (b): sonda P1 de solo lectura
-	gH6On = bootArg("-rceH6");                  // ficha 0031: sonda H6 pasiva (OFF por defecto)
 	gSwz0On = !bootArg("-rceNoSwz0");             // ficha 0038 B: swizzle 0 (ON por defecto; -rceNoSwz0 lo apaga; -rceSwz0 aceptado sin efecto)
-	gProbe49 = bootArg("-rce49");               // ficha 0049: sonda de solo lectura (OFF por defecto)
-	gProbe62 = bootArg("-rce62");               // ficha 0062: sonda de solo lectura (OFF por defecto)
-	gReposoProbe = bootArg("-rceReposoProbe");   // ficha 0036: sonda de reposo (OFF por defecto)
+	gProbe67 = bootArg("-rce67");               // ficha 0067: sonda de solo lectura (OFF por defecto)
 	gSleepNoBlock = !bootArg("-rceNoSleepNoBlock");   // ficha 0038 C: no bloquear contexto por reposo (ON por defecto; -rceNoSleepNoBlock lo apaga; -rceSleepNoBlock aceptado sin efecto)
 	gFlipOpt1 = !bootArg("-rceNoFlipOpt1");       // ficha 0038 A: Flip Option 1 fail-closed (ON por defecto; -rceNoFlipOpt1 lo apaga; -rceFlipOpt1 aceptado sin efecto)
 	{
@@ -13526,30 +12364,16 @@ extern "C" kern_return_t RenoirEnable_kern_start(kmod_info_t *, void *)
 	if (!gLive) return KERN_SUCCESS;
 
 	startHeartbeat();
-	if (gReposoProbe) startReposoProbe();   // ficha 0036
-	if (gProbe49) startProbe49();           // ficha 0049
-	if (gProbe62) startProbe62();           // ficha 0062
+	if (gProbe67) startProbe67();           // ficha 0067
 	if (gAlive) startAlive();
 	if (!gNoAgp) {
 		thread_t th = nullptr;
 		if (kernel_thread_start(&agpFixThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
 	}
-	if (gPantOn) {
-		thread_t th = nullptr;
-		if (kernel_thread_start(&pantallaThread, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
-	}
 	if (!gPatchOff) startHwLibsPatch();
-	if (!gPropsOff) startInjection();
+	startProbe69();   // ficha 0069: publica la linea de tiempos a los ~60 s, siempre
 
-	if (!gMatchOff) {
-		bool patched = false;
-		if (!gCopies) patched = patchPersonalities();
-		if (patched) {
-			snprintf(gStatus, sizeof(gStatus), "start=ok mode=live match=patched");
-		} else {
-			addPersonalityCopies(gMatchNow);
-		}
-	}
+	if (!gMatchOff) addPersonalityCopies(gMatchNow);   // ficha 0069: siempre copias
 	return KERN_SUCCESS;
 }
 

@@ -1,14 +1,16 @@
 # Sources
 
-Where each part of the driver comes from. Addresses refer to the macOS 26.7.3 (25G342) kexts; before writing, each code patch
-checks that the original bytes match and, if they do not, touches nothing. One exception: the HWLibs device table entry is written after
-checking only that the kext is there. Since 0.1.1 none of this runs unless the kernel is the 25G342 one.
+Where each part of the driver comes from. Addresses refer to the macOS 26.7.3 (25G342) kexts; for 26.7.4 (25G429) and 26.7.5 (25G450)
+the driver translates them per version with the `kRceVersions` table (verified against the 26.7.4 KDK; 26.7.5 shares the same kernel
+and AMD kext UUIDs). Before writing, each code patch checks that the original bytes match and, if they do not, touches nothing. One
+exception: the HWLibs device table entry is written after checking only that the kext is there. Since 0.1.1 none of this runs unless
+the kernel and the five AMD kexts match a supported version.
 
 ## Source types
 
 | Type | What it is |
 |---|---|
-| **Apple (static)** | Local analysis of the macOS 26.7.3 binaries: `AMDRadeonX6000Framebuffer`, `AMDRadeonX5000`, `AMDRadeonX5000HWServices` (HWLibs), `IOAcceleratorFamily2`, `IOPCIFamily` and the kernel (KDK). No Apple binary is published. |
+| **Apple (static)** | Local analysis of the macOS 26.7.3 and 26.7.4 binaries (KDKs) and UUID comparison with 26.7.5: `AMDRadeonX6000Framebuffer`, `AMDRadeonX5000`, `AMDRadeonX5000HWServices` (HWLibs), `IOAcceleratorFamily2`, `IOPCIFamily` and the kernel. No Apple binary is published. |
 | **Linux** | `amdgpu` driver of Linux kernel 6.12: hardware data only (registers, ids, sizes, IP versions). No code was copied. |
 | **Mesa** | Hardware data from `src/amd` (e.g. RB+ support on Renoir). No code was copied. |
 | **linux-firmware** | AMD firmware for Renoir, commit `8ac1360f` (2026-12-18), unmodified. |
@@ -20,8 +22,8 @@ checking only that the kext is there. Since 0.1.1 none of this runs unless the k
 | Part (function in `driver/RenoirEnable.cpp`) | What it does | Source |
 |---|---|---|
 | `patchPersonalities`, `RCE_APU` | Adds Apple's personalities with `IOPCIMatch` `0x16361002` | Apple (`Info.plist`), Linux (Renoir id), measured |
-| Version check at boot (`kKernelUuid25G342`) | Turns the driver off if the kernel is not the 25G342 one | Apple (kernel UUID in the KDK), xnu source (`kernel_uuid_string`), measured |
-| GPU name (`driver/props.inc`: `model`, `ATY,FamilyName`, `ATY,DeviceName`) | Shows "AMD Radeon Graphics" | Apple (which properties the drivers read); the text comes from the processor's own name string |
+| Version check at boot (`kRceVersions`, `x5`) | Turns the driver off unless the kernel and the five AMD kexts match 26.7.3 (25G342), 26.7.4 (25G429) or 26.7.5 (25G450); translates X5000 addresses for 26.7.4/26.7.5 | Apple (KDKs 26.7.3/26.7.4, UUIDs), xnu source (`kernel_uuid_string`), measured |
+| GPU name and gate key (`driver/props.inc`: `model`, `ATY,FamilyName`, `ATY,DeviceName`, `RenoirEnableListo`) | Shows "AMD Radeon Graphics" and publishes the key that opens the AMD drivers only after the check passes | Apple (which properties the drivers read); the text comes from the processor's own name string |
 | Kext addresses in the system collection | To locate each patch in memory | Apple (`LC_FILESET_ENTRY` of `SystemKernelExtensions.kc`) |
 | HWLibs device table (type 3) | Makes HWLibs handle `0x1636` | Apple (HWLibs table), measured |
 | `patchAsicInfoRenoir` (`revNo` 0, `emuRevNo` `0x91`) | Family and revision for the display | Linux (`RENOIR_A0` in `dal_asic_id.h`) |
@@ -48,7 +50,7 @@ checking only that the kext is there. Since 0.1.1 none of this runs unless the k
 
 ## Validation
 
-On the test machine (Renoir `1002:1636`, HDMI 1920×1080 at 75 Hz, macOS 26.7.3 25G342), booting with this driver:
+On the test machine (Renoir `1002:1636`, HDMI 1920×1080 at 75 Hz, macOS 26.7.3 25G342, 26.7.4 25G429 and 26.7.5 25G450), booting with this driver:
 
 - 2-minute Metal stress test (compute, 1.6 GiB of VRAM, drawing at 1920×1080): 0 errors, 0 differing data, 0 GPU resets.
 - OpenGL 4.1; 4K video; accelerated WebGL and WebGPU.

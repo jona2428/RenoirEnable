@@ -3,7 +3,7 @@
 Read in English: [README.md](README.md)
 
 Driver experimental para la gráfica integrada **AMD Renoir** (`1002:1636`, la de los APU Ryzen serie 4000 con gráficos Radeon Vega)
-en **macOS 26.7.3 (build 25G342)**, para equipos con OpenCore.
+en **macOS 26.7.3 (build 25G342), 26.7.4 (build 25G429) y 26.7.5 (build 25G450)**, para equipos con OpenCore.
 
 > **Beta experimental.** Funciona en un equipo concreto y se publica para que otros con Renoir lo prueben. Lee «Límites» antes de usarlo.
 
@@ -32,7 +32,7 @@ No modifica ningún archivo del sistema: todos los cambios se hacen en memoria y
 
 ## Límites
 
-- **Sólo macOS 26.7.3, build 25G342.** Los parches usan direcciones exactas de los drivers de esa versión. Desde la 0.1.1 el kext comprueba el kernel al arrancar y, en cualquier otra versión, se apaga solo: macOS debería arrancar entonces sin aceleración gráfica. Se probó simulando otra versión, no en una real, así que no actualices macOS confiando en ello. **La 0.1.0 no tiene esta comprobación.**
+- **Sólo macOS 26.7.3 (25G342), 26.7.4 (25G429) y 26.7.5 (25G450).** Los parches usan direcciones exactas de los drivers de esas versiones. La 26.7.4 y la 26.7.5 comparten los mismos UUID de kernel y de drivers de AMD; la 26.7.4 y la 26.7.5 se probaron en hardware real, y la 26.7.3 con el driver 0.1.1 (su fila se conserva en la 0.1.3). Desde la 0.1.1 el kext comprueba el kernel al arrancar y, en cualquier otra versión, se apaga solo: macOS debería arrancar entonces sin aceleración gráfica. **La 0.1.0 no tiene esta comprobación.**
 - **Sólo probado en un equipo** (Renoir `1002:1636`) y con **una** pantalla HDMI. Otras Renoir, Lucienne o Cezanne no están probadas y el kext no se carga en ellas.
 - En el registro del sistema aparecen muchos `AMD ERROR! Failed to allocate size:…`. Son inofensivos: el test de estrés los provoca y no falla nada.
 - Al apagar puede aparecer un informe «shutdown stall» (apagado lento de algunas apps). No es un fallo del driver.
@@ -42,7 +42,7 @@ No modifica ningún archivo del sistema: todos los cambios se hacen en memoria y
 ## Requisitos
 
 - Equipo con AMD Renoir `1002:1636` arrancando con **OpenCore**.
-- macOS 26.7.3 (25G342).
+- macOS 26.7.3 (25G342), 26.7.4 (25G429) o 26.7.5 (25G450).
 - Probado con SIP parcialmente desactivado en OpenCore (`csr-active-config` = `03 0A 00 00`); no se ha comprobado si es imprescindible.
 - **No uses WhateverGreen** (ni otro kext que parchee los drivers gráficos de AMD) junto con RenoirEnable. El equipo de prueba no lo carga; la combinación no está probada y puede dar conflictos.
 - RenoirEnable no depende de Lilu.
